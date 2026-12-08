@@ -1,6 +1,7 @@
 /*
  * wattdog.bpf.c — In-kernel sched_ext (eBPF) fixed-point neural network
- * for energy-efficient, latency-guarded CPU scheduling and DVFS control.
+ * for energy-efficient, latency-guarded CPU scheduling, LLC/SMT-aware
+ * core packing, dynamic timeslicing, and direct DVFS (cpuperf) control.
  *
  * SPDX-License-Identifier: GPL-2.0
  */
@@ -13,7 +14,7 @@ char _license[] SEC("license") = "GPL";
 UEI_DEFINE(uei);
 
 #define SHARED_DSQ 0
-#define MAX_PACK_SCAN 32
+#define MAX_PACK_SCAN 64
 
 /* Double-buffered NN weights: userspace writes inactive slot, then flips active_slot */
 struct {
@@ -31,15 +32,15 @@ struct {
     __type(value, struct wattdog_nn_ctrl);
 } nn_ctrl_map SEC(".maps");
 
-/* Topology map: cpu_id -> SMT sibling cpu_id (-1 if no sibling) */
+/* Topology & capacity map: cpu_id -> { smt_sibling, llc_id, core_id, capacity } */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, WATTDOG_MAX_CPUS);
     __type(key, u32);
-    __type(value, s32);
-} smt_sibling_map SEC(".maps");
+    __type(value, struct wattdog_cpu_topo);
+} cpu_topo_map SEC(".maps");
 
-/* Per-CPU runtime state readable across CPUs for core-packing decisions */
+/* Per-CPU runtime state readable across CPUs for LLC/SMT core-packing decisions */
 struct cpu_rt_state {
     u64 run_start_ns;
     u64 last_stop_ns;
@@ -49,7 +50,7 @@ struct cpu_rt_state {
     u32 ewma_wake_rate; /* 0..1024 */
     u32 is_busy;        /* 0 or 1 */
     u32 last_perf;      /* 0..1024 */
-    u32 pad;
+    u32 cur_task_duty;  /* 0..1024: duty ratio of currently running task */
 };
 
 struct {
@@ -59,7 +60,7 @@ struct {
     __type(value, struct cpu_rt_state);
 } cpu_state_map SEC(".maps");
 
-/* Lock-free per-CPU telemetry + exact scheduling latency histograms */
+/* Lock-free per-CPU telemetry + exact scheduling latency histograms + NN X-ray */
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
@@ -74,6 +75,7 @@ struct task_ctx {
     u64 last_stop_ns;
     u64 ewma_run_ns;
     u64 ewma_sleep_ns;
+    u64 last_slice_ns;
     u32 last_packed;
     u32 sync_wake;
 };
@@ -106,13 +108,6 @@ static __always_inline s32 clamp_s32(s32 v, s32 lo, s32 hi)
     return v;
 }
 
-static __always_inline s32 relu_branchless(s32 x)
-{
-    /* Arithmetic right shift by 31 yields -1 for x < 0 and 0 for x >= 0.
-     * Zero branches -> prevents exponential BPF verifier state explosion. */
-    return x & ~(x >> 31);
-}
-
 static __always_inline u32 clamp_u32(u32 v, u32 lo, u32 hi)
 {
     if (v < lo)
@@ -122,10 +117,17 @@ static __always_inline u32 clamp_u32(u32 v, u32 lo, u32 hi)
     return v;
 }
 
+static __always_inline s32 relu_branchless(s32 x)
+{
+    /* Arithmetic right shift by 31 yields -1 for x < 0 and 0 for x >= 0.
+     * Zero branches -> prevents exponential BPF verifier state explosion. */
+    return x & ~(x >> 31);
+}
+
 static __always_inline u32 lat_ns_to_bucket(u64 lat_ns)
 {
     u64 us = lat_ns >> 10; /* approx microseconds */
-    /* Bucket 0: <16us, 1: <32us, 2: <64us, ..., 15: >=512ms */
+    /* Bucket 0: <16us, 1: <32us, 2: <64us, ..., 15: >=256ms */
     if (us < 16) return 0;
     if (us < 32) return 1;
     if (us < 64) return 2;
@@ -164,19 +166,28 @@ static __always_inline struct cpu_rt_state *get_cpu_state(s32 cpu)
     return bpf_map_lookup_elem(&cpu_state_map, &key);
 }
 
-static __always_inline s32 get_smt_sibling(s32 cpu)
+static __always_inline struct wattdog_cpu_topo *get_cpu_topo(s32 cpu)
 {
     if (cpu < 0 || cpu >= WATTDOG_MAX_CPUS)
-        return -1;
+        return NULL;
     u32 key = (u32)cpu;
-    s32 *sib = bpf_map_lookup_elem(&smt_sibling_map, &key);
-    if (!sib)
-        return -1;
-    return *sib;
+    return bpf_map_lookup_elem(&cpu_topo_map, &key);
+}
+
+static __always_inline s32 get_smt_sibling(s32 cpu)
+{
+    struct wattdog_cpu_topo *topo = get_cpu_topo(cpu);
+    return topo ? topo->smt_sibling : -1;
+}
+
+static __always_inline s32 get_llc_id(s32 cpu)
+{
+    struct wattdog_cpu_topo *topo = get_cpu_topo(cpu);
+    return topo ? topo->llc_id : 0;
 }
 
 /*
- * Fixed-point Q10 MLP forward pass (8 -> 12 ReLU -> 2) executed inside the kernel.
+ * Fixed-point Q10 MLP forward pass (10 -> 16 ReLU -> 3) executed inside the kernel.
  * Fuses the hidden and output layers into a single bpf_for loop with branchless
  * ReLU: zero hidden[] stack allocation, tiny BPF stack footprint, and minimal
  * verifier complexity.
@@ -188,6 +199,7 @@ static __noinline int wattdog_nn_infer(
 {
     s64 out0 = (s64)w->b2[0] << WATTDOG_NN_SHIFT;
     s64 out1 = (s64)w->b2[1] << WATTDOG_NN_SHIFT;
+    s64 out2 = (s64)w->b2[2] << WATTDOG_NN_SHIFT;
     u32 j;
 
     bpf_for(j, 0, WATTDOG_NN_HIDDEN) {
@@ -199,21 +211,25 @@ static __noinline int wattdog_nn_infer(
         s32 h = relu_branchless((s32)(acc >> WATTDOG_NN_SHIFT));
         out0 += (s64)w->w2[0][j] * (s64)h;
         out1 += (s64)w->w2[1][j] * (s64)h;
+        out2 += (s64)w->w2[2][j] * (s64)h;
     }
 
     out[0] = clamp_s32((s32)(out0 >> WATTDOG_NN_SHIFT), -2048, 2048);
     out[1] = clamp_s32((s32)(out1 >> WATTDOG_NN_SHIFT), -2048, 2048);
+    out[2] = clamp_s32((s32)(out2 >> WATTDOG_NN_SHIFT), -2048, 2048);
     return 0;
 }
 
 /*
- * Build the 8 normalized Q10 [0..1024] input features for the in-kernel NN.
+ * Build the 10 normalized Q10 [0..1024] input features for the in-kernel NN.
  */
 static __always_inline void build_features(
     struct task_struct *p,
     struct task_ctx *tctx,
     s32 cpu,
     u64 wake_flags,
+    u64 now,
+    bool in_tick,
     const struct wattdog_nn_ctrl *ctrl,
     s32 feat[WATTDOG_NN_IN])
 {
@@ -221,8 +237,29 @@ static __always_inline void build_features(
     s32 sib = get_smt_sibling(cpu);
     struct cpu_rt_state *sib_st = get_cpu_state(sib);
 
-    /* f[0]: CPU utilization EWMA [0..1024] */
+    /* f[0]: CPU utilization EWMA [0..1024] with idle decay & in-flight run boost */
     u32 util = cst ? cst->ewma_util : 256;
+    if (cst) {
+        if (cst->is_busy && now > cst->run_start_ns) {
+            u64 inflight_ns = now - cst->run_start_ns;
+            if (inflight_ns > 2000000ULL) {
+                /* Sustained in-flight execution: blend rapidly toward 1024 */
+                u32 ramp = inflight_ns > 8000000ULL ? 1024 : (u32)(inflight_ns >> 13);
+                if (ramp > util)
+                    util = (util + ramp) >> 1;
+            }
+        } else if (!cst->is_busy && cst->last_stop_ns > 0 && now > cst->last_stop_ns) {
+            /* Decay stale utilization if the CPU has been sleeping */
+            u64 idle_ns = now - cst->last_stop_ns;
+            if (idle_ns > 64000000ULL)
+                util >>= 3;
+            else if (idle_ns > 16000000ULL)
+                util >>= 2;
+            else if (idle_ns > 4000000ULL)
+                util >>= 1;
+        }
+    }
+    util = clamp_u32(util, 0, 1024);
 
     /* f[1]: Global shared DSQ pressure [0..1024] (8 queued tasks = saturated) */
     s32 qlen = scx_bpf_dsq_nr_queued(SHARED_DSQ);
@@ -231,10 +268,16 @@ static __always_inline void build_features(
     /* f[2]: Per-CPU wakeup frequency EWMA [0..1024] */
     u32 wake_rate = cst ? cst->ewma_wake_rate : 128;
 
-    /* f[3]: Task burst duty ratio (short burst -> low, long compute -> high) */
+    /* f[3]: Task burst duty ratio (short burst -> low, sustained compute -> high) */
     u32 duty = 512;
     if (tctx) {
-        u64 r = tctx->ewma_run_ns >> 10;   /* ~us */
+        u64 r_ns = tctx->ewma_run_ns;
+        if (in_tick && tctx->last_run_ns > 0 && now > tctx->last_run_ns) {
+            u64 cur_run = now - tctx->last_run_ns;
+            if (cur_run > r_ns)
+                r_ns = cur_run;
+        }
+        u64 r = r_ns >> 10;                /* ~us */
         u64 s = tctx->ewma_sleep_ns >> 10; /* ~us */
         u64 denom = r + s + 1;
         u64 ratio = (r << 10) / denom;
@@ -248,7 +291,8 @@ static __always_inline void build_features(
     /* f[5]: Fraction of system CPUs currently active [0..1024] */
     u32 nr = ctrl->nr_cpus > 0 ? ctrl->nr_cpus : 1;
     s64 act = active_cpus_approx;
-    if (act < 0) act = 0;
+    if (act < 0)
+        act = 0;
     u32 active_ratio = clamp_u32((u32)(((u64)act << 10) / nr), 0, 1024);
 
     /* f[6]: SMT sibling already busy? (1024 = packing here avoids waking a C3 core) */
@@ -256,8 +300,22 @@ static __always_inline void build_features(
 
     /* f[7]: Latency-sensitive / synchronous wakeup hint */
     u32 is_sync = (wake_flags & SCX_WAKE_SYNC) ? 1024 : 0;
-    if (!is_sync && tctx && tctx->ewma_run_ns < 500000ULL && tctx->ewma_sleep_ns > 1000000ULL)
+    if (!is_sync && !in_tick && tctx &&
+        tctx->ewma_run_ns < 500000ULL && tctx->ewma_sleep_ns > 1000000ULL)
         is_sync = 768; /* Short interactive burst waking from sleep */
+
+    /* f[8]: Live AC/Battery + Thermal pressure from userspace [0..1024] */
+    u32 pwr_pressure = clamp_u32(ctrl->power_pressure, 0, 1024);
+
+    /* f[9]: Normalized Linux task priority weight (nice +19 -> ~0, 0 -> 512, -20 -> 1024) */
+    u32 w = p->scx.weight;
+    u32 prio_norm;
+    if (w <= 100) {
+        prio_norm = (w * 512) / 100;
+    } else {
+        prio_norm = 512 + clamp_u32(((w - 100) * 512) / 900, 0, 512);
+    }
+    prio_norm = clamp_u32(prio_norm, 0, 1024);
 
     feat[0] = (s32)util;
     feat[1] = (s32)runq_pressure;
@@ -267,6 +325,17 @@ static __always_inline void build_features(
     feat[5] = (s32)active_ratio;
     feat[6] = (s32)sib_busy;
     feat[7] = (s32)is_sync;
+    feat[8] = (s32)pwr_pressure;
+    feat[9] = (s32)prio_norm;
+}
+
+static __always_inline u64 map_nn_slice(const struct wattdog_nn_ctrl *ctrl, s32 out_slice)
+{
+    u64 smin = ctrl->slice_min_ns > 0 ? ctrl->slice_min_ns : 1500000ULL;
+    u64 smax = ctrl->slice_max_ns >= smin ? ctrl->slice_max_ns : 10000000ULL;
+    s32 raw = clamp_s32(out_slice + 512, 0, 1024);
+    u64 span = smax - smin;
+    return smin + ((span * (u64)raw) >> 10);
 }
 
 static __always_inline void apply_cpuperf(s32 cpu, u32 perf, struct wattdog_cpu_stats *st)
@@ -285,11 +354,33 @@ static __always_inline void apply_cpuperf(s32 cpu, u32 perf, struct wattdog_cpu_
     }
 }
 
+static __always_inline void record_nn_xray(
+    struct wattdog_cpu_stats *st,
+    const s32 feat[WATTDOG_NN_IN],
+    const s32 out[WATTDOG_NN_OUT],
+    u64 slice_ns)
+{
+    if (!st)
+        return;
+
+    st->nn_inferences++;
+    st->last_pack_bias = clamp_s32(out[1], -1024, 1024);
+    st->last_slice_us = (u32)(slice_ns >> 10);
+    st->slice_sum_ns += slice_ns;
+    st->slice_samples++;
+
+    #pragma unroll
+    for (int i = 0; i < WATTDOG_NN_IN; i++)
+        st->last_feat[i] = feat[i];
+    #pragma unroll
+    for (int k = 0; k < WATTDOG_NN_OUT; k++)
+        st->last_out[k] = out[k];
+}
+
 /*
- * Energy-aware CPU selection driven by the in-kernel NN.
- * - pack_bias > 0: consolidate onto an already-awake physical core (SMT sibling)
- *   or lowest-index idle CPU so upper cores remain in deep C3 sleep.
- * - pack_bias <= 0: spread onto a fully idle physical core for peak throughput & p99.
+ * Energy-aware LLC + SMT core packing.
+ * Consolidates onto an already-awake physical core (SMT sibling) in the same LLC,
+ * or lowest-index idle CPU in the same LLC so upper cores remain in deep C3 sleep.
  */
 static __always_inline s32 pick_packed_cpu(
     struct task_struct *p,
@@ -297,7 +388,9 @@ static __always_inline s32 pick_packed_cpu(
     u32 nr_cpus,
     bool *is_idle)
 {
-    /* 1. If prev_cpu is idle and its SMT sibling is already awake, reuse it (cache-hot + 0 core wakes) */
+    s32 prev_llc = get_llc_id(prev_cpu);
+
+    /* 1. If prev_cpu is idle and its SMT sibling is already awake, reuse it (L1/L2 warm + 0 core wakes) */
     s32 prev_sib = get_smt_sibling(prev_cpu);
     struct cpu_rt_state *prev_sib_st = get_cpu_state(prev_sib);
     if (prev_sib_st && prev_sib_st->is_busy &&
@@ -307,15 +400,17 @@ static __always_inline s32 pick_packed_cpu(
         return prev_cpu;
     }
 
-    /* 2. Scan for an idle CPU whose physical core sibling is already busy */
     u32 limit = nr_cpus;
     if (limit > MAX_PACK_SCAN)
         limit = MAX_PACK_SCAN;
 
     u32 c;
+    /* 2. Scan for an idle CPU in the same LLC whose physical core sibling is already busy */
     bpf_for(c, 0, limit) {
-        s32 sib = get_smt_sibling((s32)c);
-        struct cpu_rt_state *sst = get_cpu_state(sib);
+        struct wattdog_cpu_topo *topo = get_cpu_topo((s32)c);
+        if (!topo || topo->llc_id != prev_llc)
+            continue;
+        struct cpu_rt_state *sst = get_cpu_state(topo->smt_sibling);
         if (sst && sst->is_busy &&
             bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
             scx_bpf_test_and_clear_cpu_idle((s32)c)) {
@@ -324,7 +419,19 @@ static __always_inline s32 pick_packed_cpu(
         }
     }
 
-    /* 3. Otherwise pack onto the lowest-index idle CPU to leave upper cores in C3 */
+    /* 3. Pack onto the lowest-index idle CPU in the same LLC to keep upper cores in C3 */
+    bpf_for(c, 0, limit) {
+        struct wattdog_cpu_topo *topo = get_cpu_topo((s32)c);
+        if (topo && topo->llc_id != prev_llc)
+            continue;
+        if (bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
+            scx_bpf_test_and_clear_cpu_idle((s32)c)) {
+            *is_idle = true;
+            return (s32)c;
+        }
+    }
+
+    /* 4. Cross-LLC fallback: lowest-index idle CPU anywhere */
     bpf_for(c, 0, limit) {
         if (bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
             scx_bpf_test_and_clear_cpu_idle((s32)c)) {
@@ -334,6 +441,34 @@ static __always_inline s32 pick_packed_cpu(
     }
 
     return prev_cpu;
+}
+
+/*
+ * Latency-first spread: preserve L2 cache if prev_cpu's entire physical core is idle,
+ * otherwise grab a fully idle physical core via SCX_PICK_IDLE_CORE.
+ */
+static __always_inline s32 pick_spread_cpu(
+    struct task_struct *p,
+    s32 prev_cpu,
+    u64 wake_flags,
+    bool *is_idle)
+{
+    s32 prev_sib = get_smt_sibling(prev_cpu);
+    struct cpu_rt_state *prev_sib_st = get_cpu_state(prev_sib);
+    if ((!prev_sib_st || !prev_sib_st->is_busy) &&
+        bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
+        scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
+        *is_idle = true;
+        return prev_cpu;
+    }
+
+    s32 idle_core = scx_bpf_pick_idle_cpu(p->cpus_ptr, SCX_PICK_IDLE_CORE);
+    if (idle_core >= 0) {
+        *is_idle = true;
+        return idle_core;
+    }
+
+    return scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, is_idle);
 }
 
 s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
@@ -374,36 +509,34 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
     bool packed_decision = false;
 
     if (ctrl && ctrl->nn_enabled) {
-        slice_ns = ctrl->slice_ns > 0 ? ctrl->slice_ns : SCX_SLICE_DFL;
         u32 slot = ctrl->active_slot & 1;
         struct wattdog_nn_weights *w = bpf_map_lookup_elem(&nn_weights_map, &slot);
 
         if (w) {
             s32 feat[WATTDOG_NN_IN];
             s32 out[WATTDOG_NN_OUT];
-            build_features(p, tctx, prev_cpu, wake_flags, ctrl, feat);
+            build_features(p, tctx, prev_cpu, wake_flags, now, false, ctrl, feat);
             wattdog_nn_infer(w, feat, out);
 
-            /* Map NN out[0] (centered around 512) -> [perf_min .. perf_max] */
+            /* Map NN out[0] -> [perf_min .. perf_max] */
             u32 pmin = clamp_u32(ctrl->perf_min, 64, SCX_CPUPERF_ONE);
             u32 pmax = clamp_u32(ctrl->perf_max, pmin, SCX_CPUPERF_ONE);
             s32 raw_perf = clamp_s32(out[0] + 512, 0, 1024);
             perf_target = pmin + (((u32)raw_perf * (pmax - pmin)) >> 10);
             pack_bias = clamp_s32(out[1], -1024, 1024);
+            slice_ns = map_nn_slice(ctrl, out[2]);
 
-            if (st) {
-                st->nn_inferences++;
-                st->last_pack_bias = pack_bias;
-            }
-
-            /* Hard no-throttle safety guardrail: if recent latency exceeds budget, force boost + spread */
+            /* Hard no-throttle safety guardrail: if recent latency exceeds budget, force boost + spread + short slice */
             u64 guard_us = ctrl->lat_guard_ns >> 10;
             if (prev_st && guard_us > 0 && prev_st->ewma_lat_us > guard_us) {
                 perf_target = SCX_CPUPERF_ONE;
                 pack_bias = -1024;
+                slice_ns = ctrl->slice_min_ns > 0 ? ctrl->slice_min_ns : 1500000ULL;
                 if (st)
                     st->lat_guard_trips++;
             }
+
+            record_nn_xray(st, feat, out, slice_ns);
         }
 
         /* Execute the NN's pack-vs-spread routing decision */
@@ -412,22 +545,17 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             cpu = pick_packed_cpu(p, prev_cpu, ctrl->nr_cpus, &is_idle);
             packed_decision = true;
         } else {
-            /* Latency-first spread: prefer a fully idle physical core */
-            s32 idle_core = scx_bpf_pick_idle_cpu(p->cpus_ptr, SCX_PICK_IDLE_CORE);
-            if (idle_core >= 0) {
-                cpu = idle_core;
-                is_idle = true;
-            } else {
-                cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
-            }
+            cpu = pick_spread_cpu(p, prev_cpu, wake_flags, &is_idle);
             packed_decision = false;
         }
     } else {
         cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
     }
 
-    if (tctx)
+    if (tctx) {
         tctx->last_packed = packed_decision ? 1 : 0;
+        tctx->last_slice_ns = slice_ns;
+    }
 
     if (st) {
         if (packed_decision)
@@ -452,22 +580,41 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
     struct wattdog_nn_ctrl *ctrl = get_ctrl();
     struct task_ctx *tctx = bpf_task_storage_get(&task_ctx_map, p, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
     u64 now = bpf_ktime_get_ns();
-    u64 slice_ns = (ctrl && ctrl->slice_ns > 0) ? ctrl->slice_ns : SCX_SLICE_DFL;
+    u64 slice_ns = SCX_SLICE_DFL;
+
+    if (tctx && tctx->last_slice_ns > 0) {
+        slice_ns = tctx->last_slice_ns;
+    } else if (ctrl && ctrl->slice_min_ns > 0 && ctrl->slice_max_ns >= ctrl->slice_min_ns) {
+        slice_ns = (ctrl->slice_min_ns + ctrl->slice_max_ns) >> 1;
+    }
 
     if (tctx)
         tctx->enqueued_ns = now;
 
-    /* Fair vtime with bounded latency credit for short-burst interactive tasks */
+    /* Fair vtime with bounded latency credit for short-burst interactive & high-prio tasks */
     u64 vtime = p->scx.dsq_vtime;
     u64 min_vtime = vtime_now > slice_ns ? (vtime_now - slice_ns) : 0;
     if (vtime < min_vtime)
         vtime = min_vtime;
 
-    /* Interactive bonus: short-running tasks get priority ahead of batch jobs */
-    if (tctx && tctx->ewma_run_ns < 500000ULL && vtime > (slice_ns >> 2))
+    bool is_interactive = tctx && (tctx->sync_wake || tctx->ewma_run_ns < 500000ULL);
+    if (is_interactive && vtime > (slice_ns >> 2))
         vtime -= (slice_ns >> 2);
 
     scx_bpf_dsq_insert_vtime(p, SHARED_DSQ, slice_ns, vtime, enq_flags);
+
+    /* Preempt kick: if an urgent interactive task waits behind batch work, kick prev_cpu */
+    if (ctrl && ctrl->nn_enabled && (is_interactive || p->scx.weight > 150)) {
+        s32 qlen = scx_bpf_dsq_nr_queued(SHARED_DSQ);
+        s32 prev_cpu = scx_bpf_task_cpu(p);
+        struct cpu_rt_state *cst = get_cpu_state(prev_cpu);
+        if (qlen <= 4 && cst && cst->is_busy && cst->cur_task_duty > 640) {
+            scx_bpf_kick_cpu(prev_cpu, SCX_KICK_PREEMPT);
+            struct wattdog_cpu_stats *st = get_cpu_stats();
+            if (st)
+                st->preempt_kicks++;
+        }
+    }
 }
 
 void BPF_STRUCT_OPS(wattdog_dispatch, s32 cpu, struct task_struct *prev)
@@ -487,6 +634,7 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
         vtime_now = p->scx.dsq_vtime;
 
     u64 lat_ns = 0;
+    u32 task_duty = 512;
     if (tctx) {
         if (tctx->enqueued_ns > 0 && now > tctx->enqueued_ns) {
             lat_ns = now - tctx->enqueued_ns;
@@ -495,6 +643,9 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
         }
         tctx->last_run_ns = now;
         tctx->enqueued_ns = 0;
+        u64 r = tctx->ewma_run_ns >> 10;
+        u64 s = tctx->ewma_sleep_ns >> 10;
+        task_duty = clamp_u32((u32)((r << 10) / (r + s + 1)), 0, 1024);
     }
 
     if (cst) {
@@ -503,6 +654,7 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
             __sync_fetch_and_add(&active_cpus_approx, 1);
         }
         cst->run_start_ns = now;
+        cst->cur_task_duty = task_duty;
         u32 lat_us = (u32)(lat_ns >> 10);
         if (lat_us > 65535)
             lat_us = 65535;
@@ -511,13 +663,14 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
 
     if (st) {
         st->dispatches++;
+        st->is_busy = 1;
         u32 b = lat_ns_to_bucket(lat_ns);
         if (b < WATTDOG_LAT_BUCKETS)
             st->lat_hist[b]++;
         st->last_lat_us = (u32)(lat_ns >> 10);
     }
 
-    /* Update per-PID wakeup & max-latency diagnostics */
+    /* Race-free per-PID wakeup & max-latency diagnostics */
     u32 pid = p->tgid;
     struct wattdog_pid_stats *ps = bpf_map_lookup_elem(&pid_stats_map, &pid);
     if (!ps) {
@@ -532,13 +685,13 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
             init.spread_cnt = 1;
         bpf_map_update_elem(&pid_stats_map, &pid, &init, BPF_ANY);
     } else {
-        ps->wakeups++;
+        __sync_fetch_and_add(&ps->wakeups, 1);
         if (lat_ns > ps->max_lat_ns)
             ps->max_lat_ns = lat_ns;
         if (tctx && tctx->last_packed)
-            ps->packed_cnt++;
+            __sync_fetch_and_add(&ps->packed_cnt, 1);
         else
-            ps->spread_cnt++;
+            __sync_fetch_and_add(&ps->spread_cnt, 1);
     }
 }
 
@@ -581,6 +734,7 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
 
     if (st) {
         st->busy_ns += run_ns;
+        st->is_busy = 0;
         if (cst)
             st->last_util = cst->ewma_util;
     }
@@ -588,12 +742,13 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
     u32 pid = p->tgid;
     struct wattdog_pid_stats *ps = bpf_map_lookup_elem(&pid_stats_map, &pid);
     if (ps)
-        ps->runtime_ns += run_ns;
+        __sync_fetch_and_add(&ps->runtime_ns, run_ns);
 }
 
 /*
  * Periodic tick hook: re-runs the in-kernel NN for sustained CPU-bound tasks
- * so compute phases ramp cpuperf smoothly even without frequent wakeups.
+ * with live in-flight run duration so compute phases ramp cpuperf & slice
+ * smoothly while enforcing the hard latency guardrail.
  */
 void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
 {
@@ -602,6 +757,7 @@ void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
         return;
 
     s32 cpu = scx_bpf_task_cpu(p);
+    u64 now = bpf_ktime_get_ns();
     u32 slot = ctrl->active_slot & 1;
     struct wattdog_nn_weights *w = bpf_map_lookup_elem(&nn_weights_map, &slot);
     if (!w)
@@ -609,21 +765,33 @@ void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
 
     struct task_ctx *tctx = bpf_task_storage_get(&task_ctx_map, p, 0, 0);
     struct wattdog_cpu_stats *st = get_cpu_stats();
+    struct cpu_rt_state *cst = get_cpu_state(cpu);
 
     s32 feat[WATTDOG_NN_IN];
     s32 out[WATTDOG_NN_OUT];
-    build_features(p, tctx, cpu, 0, ctrl, feat);
+    build_features(p, tctx, cpu, 0, now, true, ctrl, feat);
     wattdog_nn_infer(w, feat, out);
 
     u32 pmin = clamp_u32(ctrl->perf_min, 64, SCX_CPUPERF_ONE);
     u32 pmax = clamp_u32(ctrl->perf_max, pmin, SCX_CPUPERF_ONE);
     s32 raw_perf = clamp_s32(out[0] + 512, 0, 1024);
     u32 perf_target = pmin + (((u32)raw_perf * (pmax - pmin)) >> 10);
+    u64 slice_ns = map_nn_slice(ctrl, out[2]);
 
-    if (st) {
-        st->nn_inferences++;
-        st->last_pack_bias = clamp_s32(out[1], -1024, 1024);
+    u64 guard_us = ctrl->lat_guard_ns >> 10;
+    if (cst && guard_us > 0 && cst->ewma_lat_us > guard_us) {
+        perf_target = SCX_CPUPERF_ONE;
+        slice_ns = ctrl->slice_min_ns > 0 ? ctrl->slice_min_ns : 1500000ULL;
+        if (st)
+            st->lat_guard_trips++;
     }
+
+    if (tctx)
+        tctx->last_slice_ns = slice_ns;
+
+    record_nn_xray(st, feat, out, slice_ns);
+    if (st)
+        st->last_util = (u32)feat[0];
 
     apply_cpuperf(cpu, perf_target, st);
 }

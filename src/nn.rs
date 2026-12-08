@@ -1,18 +1,119 @@
-//! Fixed-point Q10 neural network matching `src/bpf/wattdog.bpf.c` and
-//! pure-Rust Separable CMA-ES online trainer for zero-backprop kernel optimization.
+//! Fixed-point Q10 neural network (`10 -> 16 ReLU -> 3`) matching `src/bpf/wattdog.bpf.c`,
+//! workload-normalized online power modeling, and pure-Rust Antithetic Separable CMA-ES
+//! for zero-backprop live in-kernel optimization.
 
 use anyhow::{Context, Result};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-pub const NN_IN: usize = 8;
-pub const NN_HIDDEN: usize = 12;
-pub const NN_OUT: usize = 2;
+pub const NN_IN: usize = 10;
+pub const NN_HIDDEN: usize = 16;
+pub const NN_OUT: usize = 3;
 pub const NN_SCALE: f32 = 1024.0;
-#[allow(dead_code)]
 pub const NN_SHIFT: i32 = 10;
-pub const NN_PARAM_COUNT: usize = NN_HIDDEN * NN_IN + NN_HIDDEN + NN_OUT * NN_HIDDEN + NN_OUT; // 134
+pub const NN_PARAM_COUNT: usize = NN_HIDDEN * NN_IN + NN_HIDDEN + NN_OUT * NN_HIDDEN + NN_OUT; // 227
+
+pub const PROFILE_VERSION: u32 = 2;
+
+pub const FEATURE_NAMES: [&str; NN_IN] = [
+    "cpu_util",
+    "runq_depth",
+    "wake_rate",
+    "task_duty",
+    "recent_lat",
+    "active_cpu",
+    "smt_sib",
+    "sync_wake",
+    "pwr_press",
+    "task_prio",
+];
+
+pub const HIDDEN_NAMES: [&str; NN_HIDDEN] = [
+    "HighUtil",
+    "RunqPress",
+    "LatSens",
+    "SmtPack",
+    "BgPack",
+    "Compute",
+    "KeepC3",
+    "AllCore",
+    "PwrSave",
+    "HighPrio",
+    "LowPrioBg",
+    "BurstSlice",
+    "CrossA",
+    "CrossB",
+    "CrossC",
+    "CrossD",
+];
+
+#[allow(dead_code)]
+pub const OUTPUT_NAMES: [&str; NN_OUT] = ["perf_delta", "pack_bias", "slice_delta"];
+
+/// High-level scheduling/energy profile controlling bounds and pressure bias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PowerProfile {
+    /// Adapts automatically to AC/Battery state and CPU temperature.
+    Auto,
+    /// Aggressive deep-C3 packing & lower DVFS floor for maximum battery life.
+    Eco,
+    /// Best energy-delay product (EDP): saves idle/mid-load watts with crisp responsiveness.
+    Balanced,
+    /// Tight latency guardrail and high DVFS floor for sustained peak performance / gaming.
+    Performance,
+}
+
+impl PowerProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Eco => "ECO",
+            Self::Balanced => "BALANCED",
+            Self::Performance => "PERF",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Eco,
+            Self::Eco => Self::Balanced,
+            Self::Balanced => Self::Performance,
+            Self::Performance => Self::Auto,
+        }
+    }
+
+    /// Returns `(perf_min, perf_max, lat_guard_us, slice_min_us, slice_max_us)`.
+    pub fn bounds(self, user_lat_budget_us: u64) -> (u32, u32, u64, u64, u64) {
+        match self {
+            Self::Auto | Self::Balanced => (160, 1024, user_lat_budget_us, 1500, 10_000),
+            Self::Eco => (96, 896, (user_lat_budget_us as f64 * 1.4) as u64, 2000, 12_000),
+            Self::Performance => (384, 1024, (user_lat_budget_us / 2).max(500), 1000, 8000),
+        }
+    }
+
+    /// Compute live Q10 [0..1024] power_pressure hint for kernel feature f[8].
+    pub fn power_pressure(self, on_battery: bool, cpu_temp_c: Option<f64>) -> u32 {
+        let thermal = cpu_temp_c
+            .map(|t| (((t - 60.0) / 30.0).clamp(0.0, 1.0) * 512.0) as u32)
+            .unwrap_or(0);
+        let base = match self {
+            Self::Auto => {
+                if on_battery {
+                    640
+                } else {
+                    192
+                }
+            }
+            Self::Eco => 896,
+            Self::Balanced => 384,
+            Self::Performance => 0,
+        };
+        (base + thermal).min(1024)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NnWeights {
@@ -24,9 +125,27 @@ pub struct NnWeights {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedProfile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default = "default_arch")]
+    pub arch: String,
     pub generation: u32,
     pub best_loss: f64,
     pub weights: NnWeights,
+}
+
+fn default_version() -> u32 {
+    PROFILE_VERSION
+}
+
+fn default_arch() -> String {
+    format!("{NN_IN}->{NN_HIDDEN}->{NN_OUT}")
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NnInferenceDetail {
+    pub hidden: [i32; NN_HIDDEN],
+    pub out: [i32; NN_OUT],
 }
 
 impl Default for NnWeights {
@@ -38,113 +157,147 @@ impl Default for NnWeights {
 impl NnWeights {
     /// Physically grounded energy-aware prior so the kernel NN starts out smart
     /// immediately on boot (instead of random weights causing latency spikes)
-    /// and then online CMA-ES fine-tunes it to the user's exact CPU & workload.
-    ///
-    /// Features:
-    ///   0: cpu_util        [0..1]
-    ///   1: runq_pressure   [0..1]
-    ///   2: wake_rate       [0..1]
-    ///   3: task_duty       [0..1]  (short burst -> 0, sustained compute -> 1)
-    ///   4: recent_lat      [0..1]  (0..4ms)
-    ///   5: active_ratio    [0..1]
-    ///   6: sibling_busy    [0|1]
-    ///   7: is_sync_wake    [0..1]
-    ///
-    /// Outputs:
-    ///   0: perf_delta      (centered at 0 -> 512/1024 perf; +0.5 -> max boost, -0.5 -> min)
-    ///   1: pack_bias       (>0 packs onto awake cores for C3 savings, <=0 spreads for p99)
+    /// and then online Antithetic CMA-ES specializes it to the exact CPU & workload.
     pub fn energy_aware_prior() -> Self {
         let mut w1 = [[0.0f32; NN_IN]; NN_HIDDEN];
         let mut b1 = [0.0f32; NN_HIDDEN];
         let mut w2 = [[0.0f32; NN_HIDDEN]; NN_OUT];
         let mut b2 = [0.0f32; NN_OUT];
 
-        // Hidden neuron 0: High CPU utilization detector -> boost perf, spread
-        w1[0][0] = 1.0;
+        // 0: HighUtil — High CPU utilization detector -> boost perf, spread, slightly longer slice
+        w1[0][0] = 1.00;
         b1[0] = -0.15;
         w2[0][0] = 0.70;
         w2[1][0] = -0.55;
+        w2[2][0] = 0.25;
 
-        // Hidden neuron 1: Runqueue pressure detector -> strong boost & spread
-        w1[1][1] = 1.4;
+        // 1: RunqPress — Shared runqueue pressure -> strong boost, strong spread, shorter fair slice
+        w1[1][1] = 1.40;
         b1[1] = -0.05;
         w2[0][1] = 0.85;
         w2[1][1] = -0.95;
+        w2[2][1] = -0.65;
 
-        // Hidden neuron 2: Latency sensitivity detector (recent_lat + sync wake) -> boost & spread
-        w1[2][4] = 1.2;
+        // 2: LatSens — Latency sensitivity (recent_lat + sync wake) -> boost, spread, short crisp slice
+        w1[2][4] = 1.20;
         w1[2][7] = 0.65;
         b1[2] = -0.10;
         w2[0][2] = 0.75;
         w2[1][2] = -0.80;
+        w2[2][2] = -0.75;
 
-        // Hidden neuron 3: Light-load SMT packing opportunity (sibling busy, low util, low queue)
-        w1[3][6] = 0.90;
+        // 3: SmtPack — Light-load SMT packing opportunity (sibling busy, low util/queue/lat)
+        w1[3][6] = 0.95;
         w1[3][0] = -0.55;
         w1[3][1] = -0.90;
         w1[3][4] = -0.60;
         b1[3] = 0.05;
-        w2[0][3] = -0.35;
+        w2[0][3] = -0.22;
         w2[1][3] = 0.95;
+        w2[2][3] = -0.10;
 
-        // Hidden neuron 4: Chatty low-duty background task -> pack & stay low perf
+        // 4: BgPack — Chatty low-duty background task -> pack & stay low perf
         w1[4][2] = 0.75;
         w1[4][3] = -0.60;
         w1[4][7] = -0.50;
         b1[4] = 0.05;
         w2[0][4] = -0.40;
         w2[1][4] = 0.80;
+        w2[2][4] = -0.15;
 
-        // Hidden neuron 5: Sustained compute burst -> race-to-idle at higher perf, spread
+        // 5: Compute — Sustained compute burst -> race-to-idle boost, spread, long slice (less ctxsw!)
         w1[5][3] = 0.95;
         w1[5][0] = 0.45;
         b1[5] = -0.35;
         w2[0][5] = 0.65;
         w2[1][5] = -0.45;
+        w2[2][5] = 0.85;
 
-        // Hidden neuron 6: Most cores already idle & low pressure -> keep upper cores in C3
+        // 6: KeepC3 — Most cores idle & low pressure -> pack to keep upper cores in deep C3
         w1[6][5] = -0.80;
         w1[6][1] = -0.70;
         w1[6][4] = -0.50;
         b1[6] = 0.70;
         w2[0][6] = -0.30;
         w2[1][6] = 0.65;
+        w2[2][6] = 0.05;
 
-        // Hidden neuron 7: Heavy all-core load -> spread + boost
-        w1[7][5] = 1.0;
-        w1[7][0] = 0.5;
+        // 7: AllCore — Heavy all-core load -> spread + boost + long throughput slice
+        w1[7][5] = 1.00;
+        w1[7][0] = 0.50;
         b1[7] = -0.55;
         w2[0][7] = 0.55;
         w2[1][7] = -0.60;
+        w2[2][7] = 0.55;
 
-        // Hidden neurons 8..11: small diverse cross-feature units for CMA-ES to specialize
-        w1[8][0] = 0.35;
-        w1[8][3] = -0.35;
-        b1[8] = 0.10;
-        w2[0][8] = -0.15;
-        w2[1][8] = 0.20;
+        // 8: PwrSave — Battery / thermal pressure (when latency & queue are calm) -> trim perf, pack harder
+        w1[8][8] = 1.05;
+        w1[8][4] = -0.75;
+        w1[8][1] = -0.55;
+        b1[8] = -0.10;
+        w2[0][8] = -0.32;
+        w2[1][8] = 0.70;
+        w2[2][8] = 0.15;
 
-        w1[9][4] = 0.80;
-        w1[9][1] = 0.40;
-        b1[9] = -0.15;
-        w2[0][9] = 0.50;
-        w2[1][9] = -0.50;
+        // 9: HighPrio — Nice < 0 / high-weight task -> boost + spread + responsive slice
+        w1[9][9] = 1.25;
+        b1[9] = -0.65;
+        w2[0][9] = 0.65;
+        w2[1][9] = -0.75;
+        w2[2][9] = -0.50;
 
-        w1[10][6] = 0.50;
-        w1[10][7] = -0.50;
-        b1[10] = 0.05;
-        w2[0][10] = -0.15;
-        w2[1][10] = 0.35;
+        // 10: LowPrioBg — Nice > 0 background batch task -> downclock + pack + long coalesced slice
+        w1[10][9] = -1.25;
+        w1[10][4] = -0.45;
+        b1[10] = 0.55;
+        w2[0][10] = -0.55;
+        w2[1][10] = 0.85;
+        w2[2][10] = 0.45;
 
-        w1[11][2] = 0.40;
-        w1[11][5] = -0.40;
-        b1[11] = 0.15;
-        w2[0][11] = -0.10;
-        w2[1][11] = 0.25;
+        // 11: BurstSlice — Short interactive sync wakeup -> crisp short slice + spread
+        w1[11][7] = 0.90;
+        w1[11][3] = -0.65;
+        b1[11] = -0.10;
+        w2[0][11] = 0.25;
+        w2[1][11] = -0.45;
+        w2[2][11] = -0.70;
+
+        // 12..15: Diverse cross-feature units for online CMA-ES specialization
+        w1[12][0] = 0.35;
+        w1[12][3] = -0.35;
+        w1[12][8] = 0.25;
+        b1[12] = 0.05;
+        w2[0][12] = -0.15;
+        w2[1][12] = 0.20;
+        w2[2][12] = -0.10;
+
+        w1[13][4] = 0.80;
+        w1[13][1] = 0.40;
+        b1[13] = -0.15;
+        w2[0][13] = 0.45;
+        w2[1][13] = -0.45;
+        w2[2][13] = -0.35;
+
+        w1[14][6] = 0.50;
+        w1[14][7] = -0.50;
+        w1[14][8] = 0.30;
+        b1[14] = 0.05;
+        w2[0][14] = -0.15;
+        w2[1][14] = 0.35;
+        w2[2][14] = 0.10;
+
+        w1[15][2] = 0.40;
+        w1[15][5] = -0.40;
+        w1[15][9] = -0.25;
+        b1[15] = 0.15;
+        w2[0][15] = -0.10;
+        w2[1][15] = 0.25;
+        w2[2][15] = 0.05;
 
         // Mild baseline bias toward efficiency when everything is quiet
         b2[0] = -0.10;
         b2[1] = 0.10;
+        b2[2] = -0.05;
 
         Self { w1, b1, w2, b2 }
     }
@@ -216,9 +369,8 @@ impl NnWeights {
         out
     }
 
-    /// Bit-exact Rust mirror of the in-kernel `wattdog_nn_infer()` in `wattdog.bpf.c`.
-    #[allow(dead_code)]
-    pub fn infer_fixed(&self, feat: [i32; NN_IN]) -> [i32; NN_OUT] {
+    /// Bit-exact Rust mirror of `wattdog_nn_infer()` returning hidden activations and outputs.
+    pub fn infer_detailed(&self, feat: [i32; NN_IN]) -> NnInferenceDetail {
         let raw = self.to_fixed_raw();
         let mut hidden = [0i32; NN_HIDDEN];
         for j in 0..NN_HIDDEN {
@@ -238,7 +390,13 @@ impl NnWeights {
             }
             out[k] = ((acc >> NN_SHIFT) as i32).clamp(-2048, 2048);
         }
-        out
+        NnInferenceDetail { hidden, out }
+    }
+
+    /// Bit-exact Rust mirror of the in-kernel `wattdog_nn_infer()` in `wattdog.bpf.c`.
+    #[allow(dead_code)]
+    pub fn infer_fixed(&self, feat: [i32; NN_IN]) -> [i32; NN_OUT] {
+        self.infer_detailed(feat).out
     }
 
     pub fn save_profile(&self, path: &Path, generation: u32, best_loss: f64) -> Result<()> {
@@ -246,6 +404,8 @@ impl NnWeights {
             fs::create_dir_all(parent)?;
         }
         let prof = SavedProfile {
+            version: PROFILE_VERSION,
+            arch: default_arch(),
             generation,
             best_loss,
             weights: self.clone(),
@@ -257,7 +417,8 @@ impl NnWeights {
     pub fn load_profile(path: &Path) -> Result<SavedProfile> {
         let text =
             fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let prof: SavedProfile = serde_json::from_str(&text)?;
+        let prof: SavedProfile = serde_json::from_str(&text)
+            .with_context(|| format!("parsing NN profile (expected {}->{}->{})", NN_IN, NN_HIDDEN, NN_OUT))?;
         Ok(prof)
     }
 }
@@ -305,6 +466,78 @@ impl Rng {
     }
 }
 
+/// Online exponentially-weighted linear power model `P_hat(u) = intercept + slope * u`
+/// mapping CPU active utilization fraction `u ∈ [0..1]` to expected Watts.
+/// Allows CMA-ES to separate genuine scheduling energy savings from user workload shifts!
+#[derive(Debug, Clone)]
+pub struct WorkloadPowerModel {
+    decay: f64,
+    w_sum: f64,
+    su: f64,
+    sp: f64,
+    suu: f64,
+    sup: f64,
+    pub samples: u64,
+    pub intercept_w: f64,
+    pub slope_w: f64,
+    pub mean_u: f64,
+    pub mean_w: f64,
+}
+
+impl WorkloadPowerModel {
+    pub fn new() -> Self {
+        Self {
+            decay: 0.94,
+            w_sum: 0.0,
+            su: 0.0,
+            sp: 0.0,
+            suu: 0.0,
+            sup: 0.0,
+            samples: 0,
+            intercept_w: 0.0,
+            slope_w: 0.0,
+            mean_u: 0.0,
+            mean_w: 0.0,
+        }
+    }
+
+    /// Predict expected watts at active CPU utilization fraction `u` [0..1].
+    pub fn predict(&self, u: f64) -> Option<f64> {
+        if self.samples < 4 {
+            return None;
+        }
+        Some((self.intercept_w + self.slope_w * u.clamp(0.0, 1.0)).max(0.1))
+    }
+
+    /// Update the online regression with an observed `(u, watts)` pair.
+    pub fn update(&mut self, u_raw: f64, watts: f64) {
+        if !watts.is_finite() || watts <= 0.0 || !u_raw.is_finite() {
+            return;
+        }
+        let u = u_raw.clamp(0.0, 1.0);
+        let d = self.decay;
+        self.w_sum = self.w_sum * d + 1.0;
+        self.su = self.su * d + u;
+        self.sp = self.sp * d + watts;
+        self.suu = self.suu * d + u * u;
+        self.sup = self.sup * d + u * watts;
+        self.samples += 1;
+
+        self.mean_u = self.su / self.w_sum;
+        self.mean_w = self.sp / self.w_sum;
+        let var_u = (self.suu / self.w_sum) - self.mean_u * self.mean_u;
+        let cov_up = (self.sup / self.w_sum) - self.mean_u * self.mean_w;
+
+        // Only fit a non-zero slope once we have genuine utilization spread
+        if var_u > 1e-4 {
+            self.slope_w = (cov_up / var_u).clamp(0.0, 200.0);
+        } else {
+            self.slope_w = 0.0;
+        }
+        self.intercept_w = (self.mean_w - self.slope_w * self.mean_u).max(0.1);
+    }
+}
+
 /// Evaluation sample collected over one measurement window in the live kernel.
 #[derive(Debug, Clone, Copy)]
 pub struct EvalMetrics {
@@ -312,19 +545,24 @@ pub struct EvalMetrics {
     pub p99_lat_us: f64,
     pub guard_trips: u64,
     pub c3_pct: f64,
+    /// Fraction of system CPU capacity actively executing (`C0% / 100.0`, in `0.0..=1.0`).
+    pub active_util_frac: f64,
 }
 
-/// Online Separable CMA-ES (sep-CMA-ES) trainer for the 134-parameter in-kernel NN.
+/// Online Antithetic Separable CMA-ES (sep-CMA-ES) trainer for the 227-parameter in-kernel NN.
 ///
-/// Optimizes:
-///   loss = avg_watts
-///        + lat_weight * max(0, (p99_lat_us - lat_budget_us) / lat_budget_us)^2
-///        + guard_trips * 2.5
-///        - 0.01 * c3_pct   (tie-breaker rewarding deep C3 residency at equal watts)
+/// Optimizes workload-normalized energy + strict latency guardrail:
+///   eff_watts = avg_watts - slope * (active_util - mean_util)   (removes user workload swings)
+///   loss      = eff_watts
+///             + 25 * excess^2 + 4 * excess     (when p99 > lat_budget_us)
+///             + 2.5 * guard_trips
+///             - 0.008 * c3_pct
 ///
-/// Because it uses diagonal covariance adaptation + step-size control (CSA) +
-/// latency-budget rejection, it adapts safely on live hardware without ever
-/// causing sustained UI or compute throttling.
+/// Features:
+///   - Antithetic (mirrored) pairs `(m + σDz, m - σDz)` cut gradient variance in half.
+///   - Candidate 0 is always the best incumbent with EWMA re-calibration so a single
+///     lucky idle dip can never permanently freeze `best_loss`.
+///   - Safety rejection immediately restores the incumbent and tightens `σ`.
 #[derive(Debug, Clone)]
 pub struct OnlineCmaEs {
     dim: usize,
@@ -346,8 +584,10 @@ pub struct OnlineCmaEs {
     pub best_loss: f64,
     pub best_weights: NnWeights,
     pub last_loss: f64,
+    pub last_residual_w: f64,
     pub lat_budget_us: f64,
     pub loss_history: Vec<f64>,
+    pub power_model: WorkloadPowerModel,
 
     candidates: Vec<Vec<f64>>,
     candidate_losses: Vec<f64>,
@@ -357,7 +597,8 @@ pub struct OnlineCmaEs {
 impl OnlineCmaEs {
     pub fn new(initial: NnWeights, lat_budget_us: f64, seed: u64) -> Self {
         let dim = NN_PARAM_COUNT;
-        let lambda = 6usize;
+        // 1 incumbent + 3 mirrored antithetic pairs = 7 candidates per generation
+        let lambda = 7usize;
         let mu = 3usize;
 
         let raw_w: Vec<f64> = (0..mu)
@@ -390,8 +631,10 @@ impl OnlineCmaEs {
             best_loss: f64::INFINITY,
             best_weights: initial,
             last_loss: 0.0,
+            last_residual_w: 0.0,
             lat_budget_us,
             loss_history: Vec::with_capacity(256),
+            power_model: WorkloadPowerModel::new(),
             candidates: Vec::with_capacity(lambda),
             candidate_losses: Vec::with_capacity(lambda),
             rng: Rng::new(seed),
@@ -400,13 +643,26 @@ impl OnlineCmaEs {
         trainer
     }
 
-    pub fn compute_loss(&self, m: EvalMetrics) -> f64 {
-        let excess = ((m.p99_lat_us - self.lat_budget_us) / self.lat_budget_us.max(100.0)).max(0.0);
-        // Strong quadratic penalty whenever p99 scheduling latency exceeds budget
+    pub fn lambda(&self) -> usize {
+        self.lambda
+    }
+
+    pub fn compute_loss(&self, m: EvalMetrics) -> (f64, f64) {
+        let u = m.active_util_frac.clamp(0.0, 1.0);
+        let (eff_watts, residual_w) = if let Some(pred) = self.power_model.predict(u) {
+            let resid = m.avg_watts - pred;
+            // Anchor around model's mean watts so the loss stays on an intuitive positive Watt scale
+            ((self.power_model.mean_w + resid).max(0.0), resid)
+        } else {
+            (m.avg_watts, 0.0)
+        };
+
+        let excess =
+            ((m.p99_lat_us - self.lat_budget_us) / self.lat_budget_us.max(100.0)).max(0.0);
         let lat_penalty = 25.0 * excess * excess + if excess > 0.0 { 4.0 * excess } else { 0.0 };
         let guard_penalty = (m.guard_trips as f64) * 2.5;
         let c3_bonus = 0.008 * m.c3_pct.clamp(0.0, 100.0);
-        m.avg_watts + lat_penalty + guard_penalty - c3_bonus
+        (eff_watts + lat_penalty + guard_penalty - c3_bonus, residual_w)
     }
 
     /// Returns the candidate weights currently under evaluation in the kernel.
@@ -423,18 +679,29 @@ impl OnlineCmaEs {
     ///
     /// Returns `(next_weights, generation_completed, safety_rejected)`.
     pub fn report_and_next(&mut self, metrics: EvalMetrics) -> (NnWeights, bool, bool) {
-        let loss = self.compute_loss(metrics);
+        let (loss, residual_w) = self.compute_loss(metrics);
+        // Update workload baseline AFTER scoring this candidate so we don't leak self into baseline
+        self.power_model
+            .update(metrics.active_util_frac, metrics.avg_watts);
+
         self.last_loss = loss;
+        self.last_residual_w = residual_w;
         self.loss_history.push(loss);
         if self.loss_history.len() > 240 {
             self.loss_history.remove(0);
         }
 
-        let safety_rejected = metrics.p99_lat_us > self.lat_budget_us * 1.5 || metrics.guard_trips > 4;
+        let safety_rejected =
+            metrics.p99_lat_us > self.lat_budget_us * 1.5 || metrics.guard_trips > 4;
 
-        if !safety_rejected && loss < self.best_loss {
-            self.best_loss = loss;
-            self.best_weights = self.current_candidate();
+        if !safety_rejected {
+            if self.candidate_idx == 0 && self.best_loss.is_finite() {
+                // EWMA re-calibration of the incumbent prevents stale lucky-idle lock-in
+                self.best_loss = 0.70 * self.best_loss + 0.30 * loss;
+            } else if loss < self.best_loss {
+                self.best_loss = loss;
+                self.best_weights = self.current_candidate();
+            }
         }
 
         self.candidate_losses.push(loss);
@@ -450,7 +717,6 @@ impl OnlineCmaEs {
             gen_done = true;
         }
 
-        // If the previous candidate triggered a latency violation, keep exploration tight
         if safety_rejected {
             self.sigma = (self.sigma * 0.85).max(self.sigma_min);
         }
@@ -460,7 +726,7 @@ impl OnlineCmaEs {
 
     fn sample_generation(&mut self) {
         self.candidates.clear();
-        // Candidate 0 is always the current best incumbent (elitism + live noise calibration)
+        // Candidate 0 is always the current best incumbent (elitism + drift calibration)
         let incumbent: Vec<f64> = self
             .best_weights
             .to_vec()
@@ -469,20 +735,32 @@ impl OnlineCmaEs {
             .collect();
         self.candidates.push(incumbent);
 
-        // Remaining lambda - 1 candidates are antithetic-friendly Gaussian perturbations around mean
-        for _ in 1..self.lambda {
+        // Remaining candidates come in exact antithetic (mirrored) pairs: (+z, -z)
+        let pairs = (self.lambda - 1) / 2;
+        for _ in 0..pairs {
+            let mut pos = Vec::with_capacity(self.dim);
+            let mut neg = Vec::with_capacity(self.dim);
+            for i in 0..self.dim {
+                let delta = self.sigma * self.diag_std[i] * self.rng.standard_normal();
+                pos.push((self.mean[i] + delta).clamp(-3.5, 3.5));
+                neg.push((self.mean[i] - delta).clamp(-3.5, 3.5));
+            }
+            self.candidates.push(pos);
+            self.candidates.push(neg);
+        }
+
+        // Handle odd tail if lambda is ever even
+        while self.candidates.len() < self.lambda {
             let mut x = Vec::with_capacity(self.dim);
             for i in 0..self.dim {
-                let z = self.rng.standard_normal();
-                let val = (self.mean[i] + self.sigma * self.diag_std[i] * z).clamp(-3.5, 3.5);
-                x.push(val);
+                let delta = self.sigma * self.diag_std[i] * self.rng.standard_normal();
+                x.push((self.mean[i] + delta).clamp(-3.5, 3.5));
             }
             self.candidates.push(x);
         }
     }
 
     fn update_distribution(&mut self) {
-        // Rank candidates by ascending loss
         let mut order: Vec<usize> = (0..self.lambda).collect();
         order.sort_by(|&a, &b| {
             self.candidate_losses[a]
@@ -492,7 +770,6 @@ impl OnlineCmaEs {
 
         let old_mean = self.mean.clone();
 
-        // Weighted mean update
         for i in 0..self.dim {
             let mut m = 0.0;
             for (rank, &idx) in order.iter().take(self.mu).enumerate() {
@@ -511,19 +788,18 @@ impl OnlineCmaEs {
             / ((d + 2.0).powi(2) + self.mu_eff))
             .min(1.0 - c_1);
 
-        // Evolution path updates (diagonal / separable)
         let mut p_sigma_norm_sq = 0.0;
         let s_factor = (c_sigma * (2.0 - c_sigma) * self.mu_eff).sqrt();
         let c_factor = (c_c * (2.0 - c_c) * self.mu_eff).sqrt();
 
         for i in 0..self.dim {
             let step = (self.mean[i] - old_mean[i]) / self.sigma.max(1e-8);
-            self.p_sigma[i] = (1.0 - c_sigma) * self.p_sigma[i] + s_factor * (step / self.diag_std[i].max(1e-6));
+            self.p_sigma[i] = (1.0 - c_sigma) * self.p_sigma[i]
+                + s_factor * (step / self.diag_std[i].max(1e-6));
             p_sigma_norm_sq += self.p_sigma[i] * self.p_sigma[i];
             self.p_c[i] = (1.0 - c_c) * self.p_c[i] + c_factor * step;
         }
 
-        // Diagonal covariance update
         for i in 0..self.dim {
             let mut rank_mu = 0.0;
             for (rank, &idx) in order.iter().take(self.mu).enumerate() {
@@ -531,14 +807,15 @@ impl OnlineCmaEs {
                 rank_mu += self.recomb_weights[rank] * y * y;
             }
             let c_old = self.diag_std[i] * self.diag_std[i];
-            let c_new = (1.0 - c_1 - c_mu) * c_old + c_1 * self.p_c[i] * self.p_c[i] + c_mu * rank_mu;
+            let c_new =
+                (1.0 - c_1 - c_mu) * c_old + c_1 * self.p_c[i] * self.p_c[i] + c_mu * rank_mu;
             self.diag_std[i] = c_new.clamp(0.05, 4.0).sqrt();
         }
 
-        // Cumulative step-size adaptation (CSA)
         let p_sigma_norm = p_sigma_norm_sq.sqrt();
         let exponent = (c_sigma / d_sigma) * (p_sigma_norm / self.chi_n - 1.0);
-        self.sigma = (self.sigma * exponent.clamp(-0.5, 0.5).exp()).clamp(self.sigma_min, self.sigma_max);
+        self.sigma =
+            (self.sigma * exponent.clamp(-0.5, 0.5).exp()).clamp(self.sigma_min, self.sigma_max);
     }
 
     pub fn sigma(&self) -> f64 {
@@ -546,26 +823,75 @@ impl OnlineCmaEs {
     }
 }
 
+/// Canonical synthetic workload scenarios for `wattdog inspect` and unit testing.
+pub fn canonical_scenarios() -> Vec<(&'static str, &'static str, [i32; NN_IN])> {
+    vec![
+        (
+            "idle-daemon",
+            "Quiet background daemon, low util, most cores asleep",
+            [64, 0, 256, 64, 16, 64, 0, 0, 256, 512],
+        ),
+        (
+            "smt-pack-bg",
+            "Chatty background task with SMT sibling already busy",
+            [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512],
+        ),
+        (
+            "nice19-batch",
+            "Low-priority nice +19 indexer on battery",
+            [384, 64, 192, 640, 32, 256, 1024, 0, 768, 32],
+        ),
+        (
+            "interactive-ui",
+            "Wayland/audio sync wakeup with elevated latency",
+            [320, 256, 512, 96, 512, 320, 0, 1024, 256, 768],
+        ),
+        (
+            "sustained-compute",
+            "Heavy sustained parallel compute burst on AC",
+            [960, 512, 128, 960, 128, 896, 0, 0, 128, 512],
+        ),
+        (
+            "overloaded-contention",
+            "Saturated runqueue + latency-sensitive sync wake",
+            [960, 896, 384, 768, 700, 960, 0, 1024, 192, 640],
+        ),
+        (
+            "battery-thermal",
+            "Moderate load on battery at high CPU temperature",
+            [384, 64, 320, 384, 48, 256, 1024, 0, 960, 512],
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn prior_packs_light_background_and_spreads_heavy_burst() {
+    fn prior_behaves_intelligently_across_regimes() {
         let nn = NnWeights::energy_aware_prior();
 
-        // Light background task on CPU whose SMT sibling is already busy, low latency
-        let light_bg = [128, 0, 768, 128, 20, 128, 1024, 0];
+        // Light background with busy SMT sibling -> pack & low perf
+        let light_bg = [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512];
         let out_light = nn.infer_fixed(light_bg);
 
-        // Heavy latency-sensitive burst with high runqueue pressure and elevated latency
-        let heavy_burst = [960, 768, 256, 896, 640, 896, 0, 1024];
-        let out_heavy = nn.infer_fixed(heavy_burst);
+        // Heavy latency-sensitive burst -> high perf, spread, short slice
+        let heavy_ui = [960, 768, 256, 320, 640, 896, 0, 1024, 128, 768];
+        let out_ui = nn.infer_fixed(heavy_ui);
+
+        // Pure sustained compute -> high perf, spread, LONGER slice than interactive UI
+        let compute = [960, 128, 64, 960, 32, 768, 0, 0, 128, 512];
+        let out_comp = nn.infer_fixed(compute);
+
+        // Nice +19 batch on battery -> lower perf & stronger pack than compute
+        let nice_bg = [320, 0, 256, 512, 16, 192, 1024, 0, 896, 32];
+        let out_nice = nn.infer_fixed(nice_bg);
 
         assert!(
-            out_heavy[0] > out_light[0],
-            "expected higher perf for heavy burst ({}) than light bg ({})",
-            out_heavy[0],
+            out_ui[0] > out_light[0],
+            "expected higher perf for heavy UI ({}) than light bg ({})",
+            out_ui[0],
             out_light[0]
         );
         assert!(
@@ -574,39 +900,74 @@ mod tests {
             out_light[1]
         );
         assert!(
-            out_heavy[1] < 0,
-            "expected negative pack bias (spread) for heavy burst, got {}",
-            out_heavy[1]
+            out_ui[1] < 0,
+            "expected negative pack bias (spread) for heavy UI, got {}",
+            out_ui[1]
+        );
+        assert!(
+            out_comp[2] > out_ui[2],
+            "expected longer slice for sustained compute ({}) than interactive UI ({})",
+            out_comp[2],
+            out_ui[2]
+        );
+        assert!(
+            out_nice[1] > 0 && out_nice[0] < out_comp[0],
+            "expected nice+19 battery batch to pack & downclock: out_nice={out_nice:?}, out_comp={out_comp:?}"
         );
     }
 
     #[test]
-    fn cma_es_converges_on_synthetic_energy_latency_landscape() {
+    fn workload_model_normalizes_nonstationary_load() {
+        let mut model = WorkloadPowerModel::new();
+        // True system: P(u) = 5.0 + 25.0 * u
+        for i in 0..30 {
+            let u = (i % 5) as f64 * 0.2;
+            model.update(u, 5.0 + 25.0 * u);
+        }
+        let pred_idle = model.predict(0.0).unwrap();
+        let pred_half = model.predict(0.5).unwrap();
+        assert!((pred_idle - 5.0).abs() < 0.5, "pred_idle={pred_idle}");
+        assert!((pred_half - 17.5).abs() < 0.5, "pred_half={pred_half}");
+    }
+
+    #[test]
+    fn cma_es_converges_on_nonstationary_energy_latency_landscape() {
         let init = NnWeights::energy_aware_prior();
         let mut cma = OnlineCmaEs::new(init, 1500.0, 42);
 
-        // Synthetic landscape preferring lower b2[0] (lower idle perf) without violating latency
-        let mut best_seen = f64::INFINITY;
-        for _ in 0..60 {
+        // Non-stationary workload utilization fluctuating between 10% and 70%
+        let mut best_eff = f64::INFINITY;
+        for step in 0..70 {
             let cand = cma.current_candidate();
+            let u = 0.1 + 0.6 * ((step % 4) as f64 / 3.0);
             let perf_bias = cand.b2[0] as f64;
-            let watts = 8.0 + 3.0 * (perf_bias + 1.0).powi(2);
+            let watts = 5.0 + 20.0 * u + 3.0 * (perf_bias + 0.8).powi(2);
             let p99 = if perf_bias < -1.2 { 2800.0 } else { 420.0 };
             let m = EvalMetrics {
                 avg_watts: watts,
                 p99_lat_us: p99,
                 guard_trips: 0,
-                c3_pct: 75.0,
+                c3_pct: (1.0 - u) * 85.0,
+                active_util_frac: u,
             };
-            let loss = cma.compute_loss(m);
-            if loss < best_seen {
-                best_seen = loss;
+            let (loss, _) = cma.compute_loss(m);
+            if loss < best_eff {
+                best_eff = loss;
             }
             cma.report_and_next(m);
         }
 
         assert!(cma.generation >= 9);
-        assert!(cma.best_loss <= best_seen + 1e-6);
+        assert!(cma.best_loss.is_finite());
+        assert!(
+            cma.best_weights.b2[0] < init_b20(),
+            "expected CMA-ES to push b2[0] toward optimum -0.8, got {}",
+            cma.best_weights.b2[0]
+        );
+    }
+
+    fn init_b20() -> f32 {
+        NnWeights::energy_aware_prior().b2[0]
     }
 
     #[test]

@@ -1,11 +1,44 @@
 //! Real hardware telemetry: RAPL power domains, battery discharge rate,
-//! per-CPU cpuidle C-state residency, CPU frequency/governor/EPP, SMT topology,
-//! and /proc process fallback stats.
+//! hwmon APU/GPU power & thermals & fan RPM (works without root!),
+//! per-CPU cpuidle C-state residency, per-CPU frequencies, SMT/LLC/capacity topology,
+//! ACPI platform_profile, and /proc process fallback stats.
 
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Resolve `~/.config/wattdog`, honoring `SUDO_USER` so `wattdog` and `sudo wattdog`
+/// always share the same weights and sysfs rollback snapshots.
+pub fn resolve_config_dir() -> PathBuf {
+    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+        if !sudo_user.is_empty() && sudo_user != "root" {
+            if let Some(home) = lookup_user_home(&sudo_user) {
+                return home.join(".config/wattdog");
+            }
+            let fallback = PathBuf::from("/home").join(&sudo_user);
+            if fallback.exists() {
+                return fallback.join(".config/wattdog");
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".config/wattdog");
+    }
+    PathBuf::from(".")
+}
+
+fn lookup_user_home(username: &str) -> Option<PathBuf> {
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 6 && fields[0] == username {
+            return Some(PathBuf::from(fields[5]));
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone)]
 struct RaplDomain {
@@ -15,17 +48,16 @@ struct RaplDomain {
     last_uj: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RaplWatts {
     pub package_w: Option<f64>,
     pub core_w: Option<f64>,
-    #[allow(dead_code)]
     pub dram_w: Option<f64>,
-    #[allow(dead_code)]
+    pub psys_w: Option<f64>,
     pub domains: Vec<(String, f64)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BatteryInfo {
     pub status: String,
     pub capacity_pct: u32,
@@ -33,13 +65,23 @@ pub struct BatteryInfo {
     pub remaining_hours: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HwmonTelemetry {
+    pub soc_power_w: Option<f64>,
+    pub soc_power_source: Option<String>,
+    pub cpu_temp_c: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub nvme_temp_c: Option<f64>,
+    pub fan_rpm: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CStateResidency {
     pub name: String,
     pub pct: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ProcEntry {
     pub pid: u32,
     pub comm: String,
@@ -47,18 +89,32 @@ pub struct ProcEntry {
     pub wakeups_per_sec: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+pub struct CpuTopologyEntry {
+    pub cpu: usize,
+    pub smt_sibling: i32,
+    pub llc_id: i32,
+    pub core_id: u32,
+    pub capacity: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct HardwareSnapshot {
     pub rapl: RaplWatts,
     pub battery: Option<BatteryInfo>,
+    pub hwmon: HwmonTelemetry,
     pub primary_watts: Option<f64>,
     pub primary_source: String,
+    pub on_battery: bool,
     pub cstates: Vec<CStateResidency>,
     pub c0_active_pct: f64,
     pub deepest_cstate_pct: f64,
     pub avg_freq_mhz: f64,
+    pub per_cpu_freq_mhz: Vec<f64>,
+    pub scaling_driver: String,
     pub governor: String,
     pub epp: String,
+    pub platform_profile: Option<String>,
     pub top_procs: Vec<ProcEntry>,
 }
 
@@ -68,7 +124,8 @@ pub struct TelemetryReader {
     last_cstate_us: HashMap<String, u64>,
     last_cstate_time: Instant,
     nr_cpus: usize,
-    last_proc_ticks: HashMap<u32, (String, u64, u64)>, // pid -> (comm, cpu_ticks, ctx_switches)
+    topology: Vec<CpuTopologyEntry>,
+    last_proc_ticks: HashMap<u32, (String, u64, u64)>,
     last_proc_time: Instant,
     clk_tck: f64,
 }
@@ -76,6 +133,7 @@ pub struct TelemetryReader {
 impl TelemetryReader {
     pub fn new() -> Self {
         let nr_cpus = detect_online_cpus();
+        let topology = detect_cpu_topology(nr_cpus);
         let rapl_domains = discover_rapl_domains();
         let last_cstate_us = read_cstate_totals(nr_cpus);
         let last_proc_ticks = read_proc_snapshot();
@@ -87,6 +145,7 @@ impl TelemetryReader {
             last_cstate_us,
             last_cstate_time: Instant::now(),
             nr_cpus,
+            topology,
             last_proc_ticks,
             last_proc_time: Instant::now(),
             clk_tck,
@@ -97,36 +156,79 @@ impl TelemetryReader {
         self.nr_cpus
     }
 
+    pub fn topology(&self) -> &[CpuTopologyEntry] {
+        &self.topology
+    }
+
     pub fn has_rapl(&self) -> bool {
         !self.rapl_domains.is_empty()
     }
 
+    /// Full hardware snapshot including `/proc` top-process scan.
     pub fn sample(&mut self) -> HardwareSnapshot {
+        self.sample_inner(true)
+    }
+
+    /// Lightweight hardware snapshot skipping `/proc` scan (use when `sched_ext` is attached
+    /// and providing zero-overhead in-kernel per-PID stats).
+    pub fn sample_fast(&mut self) -> HardwareSnapshot {
+        self.sample_inner(false)
+    }
+
+    fn sample_inner(&mut self, include_procs: bool) -> HardwareSnapshot {
         let rapl = self.sample_rapl();
         let battery = read_battery();
+        let hwmon = read_hwmon();
         let (cstates, c0_active_pct, deepest_cstate_pct) = self.sample_cstates();
-        let avg_freq_mhz = read_avg_freq_mhz(self.nr_cpus);
+        let (per_cpu_freq_mhz, avg_freq_mhz) = read_cpu_freqs_mhz(self.nr_cpus);
+        let scaling_driver = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver")
+            .unwrap_or_else(|| "unknown".into());
         let governor = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
             .unwrap_or_else(|| "unknown".into());
         let epp = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
             .unwrap_or_else(|| "n/a".into());
-        let top_procs = self.sample_top_procs(12);
+        let platform_profile = read_trimmed("/sys/firmware/acpi/platform_profile");
+        let top_procs = if include_procs {
+            self.sample_top_procs(12)
+        } else {
+            Vec::new()
+        };
 
-        // Pick best primary power reading: prefer RAPL package (instant CPU/SoC response),
-        // fall back to battery discharge watts ONLY when discharging (charging power_now
-        // measures charge rate into the battery, not system draw).
+        let on_battery = battery
+            .as_ref()
+            .map(|b| b.status == "Discharging")
+            .unwrap_or(false);
+
+        // Multi-source primary power hierarchy:
+        //   1. RAPL package (instant, exact CPU/SoC microjoules)
+        //   2. Battery discharge (whole-system draw when discharging)
+        //   3. hwmon APU/SoC power (e.g., amdgpu PPT / zenpower — works on AC without sudo!)
         let (primary_watts, primary_source) = if let Some(pkg) = rapl.package_w {
             (Some(pkg), "RAPL pkg".to_string())
-        } else if let Some(ref b) = battery {
-            if b.status == "Discharging" {
-                if let Some(bw) = b.power_w {
-                    (Some(bw), "BAT0 discharging".to_string())
-                } else {
-                    (None, "unavailable (run with sudo for RAPL)".to_string())
-                }
+        } else if on_battery {
+            if let Some(bw) = battery.as_ref().and_then(|b| b.power_w) {
+                (Some(bw), "BAT0 discharging".to_string())
+            } else if let Some(sw) = hwmon.soc_power_w {
+                (
+                    Some(sw),
+                    hwmon
+                        .soc_power_source
+                        .clone()
+                        .unwrap_or_else(|| "hwmon".into()),
+                )
             } else {
-                (None, format!("on AC ({}) · run with sudo for RAPL", b.status))
+                (None, "unavailable (run with sudo for RAPL)".to_string())
             }
+        } else if let Some(sw) = hwmon.soc_power_w {
+            (
+                Some(sw),
+                hwmon
+                    .soc_power_source
+                    .clone()
+                    .unwrap_or_else(|| "hwmon".into()),
+            )
+        } else if let Some(ref b) = battery {
+            (None, format!("on AC ({}) · sudo for RAPL", b.status))
         } else {
             (None, "unavailable (run with sudo for RAPL)".to_string())
         };
@@ -134,14 +236,19 @@ impl TelemetryReader {
         HardwareSnapshot {
             rapl,
             battery,
+            hwmon,
             primary_watts,
             primary_source,
+            on_battery,
             cstates,
             c0_active_pct,
             deepest_cstate_pct,
             avg_freq_mhz,
+            per_cpu_freq_mhz,
+            scaling_driver,
             governor,
             epp,
+            platform_profile,
             top_procs,
         }
     }
@@ -152,6 +259,7 @@ impl TelemetryReader {
         let mut package_w = None;
         let mut core_w = None;
         let mut dram_w = None;
+        let mut psys_w = None;
         let mut domains = Vec::new();
 
         if dt >= 0.02 {
@@ -174,6 +282,8 @@ impl TelemetryReader {
                             core_w = Some(watts);
                         } else if lower.contains("dram") && dram_w.is_none() {
                             dram_w = Some(watts);
+                        } else if lower.contains("psys") && psys_w.is_none() {
+                            psys_w = Some(watts);
                         }
                         domains.push((dom.name.clone(), watts));
                     }
@@ -186,6 +296,7 @@ impl TelemetryReader {
             package_w,
             core_w,
             dram_w,
+            psys_w,
             domains,
         }
     }
@@ -198,7 +309,6 @@ impl TelemetryReader {
 
         let mut names: Vec<String> = cur.keys().cloned().collect();
         names.sort_by(|a, b| {
-            // Put POLL first, then ascending C-state depth (C1, C2, C3, C6, C10...)
             let rank = |s: &str| -> (u8, u32) {
                 if s.eq_ignore_ascii_case("POLL") {
                     (0, 0)
@@ -276,23 +386,56 @@ impl TelemetryReader {
     }
 }
 
-/// Discover SMT sibling CPU for every online CPU from sysfs topology.
-/// Returns a vec of length `nr_cpus` where `siblings[cpu] = sibling_cpu` or `-1`.
-pub fn detect_smt_siblings(nr_cpus: usize) -> Vec<i32> {
-    let mut siblings = vec![-1i32; nr_cpus];
+/// Discover full per-CPU SMT sibling, LLC domain, physical core ID, and capacity from sysfs.
+pub fn detect_cpu_topology(nr_cpus: usize) -> Vec<CpuTopologyEntry> {
+    let mut raw_max_freq = vec![0u64; nr_cpus];
+    let mut global_max_freq = 1u64;
     for cpu in 0..nr_cpus {
-        let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-        if let Some(text) = read_trimmed(&path) {
-            let parsed = parse_cpu_list(&text);
-            for other in parsed {
+        let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+        if let Some(f) = read_u64(Path::new(&p)) {
+            raw_max_freq[cpu] = f;
+            global_max_freq = global_max_freq.max(f);
+        }
+    }
+
+    let mut out = Vec::with_capacity(nr_cpus);
+    for cpu in 0..nr_cpus {
+        let sib_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        let mut smt_sibling = -1i32;
+        if let Some(text) = read_trimmed(&sib_path) {
+            for other in parse_cpu_list(&text) {
                 if other != cpu && other < nr_cpus {
-                    siblings[cpu] = other as i32;
+                    smt_sibling = other as i32;
                     break;
                 }
             }
         }
+
+        let llc_path = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3/id");
+        let llc_id = read_u64(Path::new(&llc_path)).map(|v| v as i32).unwrap_or(0);
+
+        let core_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_id");
+        let core_id = read_u64(Path::new(&core_path)).unwrap_or(cpu as u64) as u32;
+
+        // Prefer kernel cpu_capacity (ARM / hybrid Intel), else normalize cpuinfo_max_freq
+        let cap_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+        let capacity = if let Some(cap) = read_u64(Path::new(&cap_path)) {
+            (cap as u32).clamp(1, 1024)
+        } else if raw_max_freq[cpu] > 0 {
+            (((raw_max_freq[cpu] * 1024) / global_max_freq) as u32).clamp(128, 1024)
+        } else {
+            1024
+        };
+
+        out.push(CpuTopologyEntry {
+            cpu,
+            smt_sibling,
+            llc_id,
+            core_id,
+            capacity,
+        });
     }
-    siblings
+    out
 }
 
 pub fn detect_online_cpus() -> usize {
@@ -357,6 +500,104 @@ fn discover_rapl_domains() -> Vec<RaplDomain> {
     domains
 }
 
+fn read_hwmon() -> HwmonTelemetry {
+    let mut out = HwmonTelemetry::default();
+    let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    let mut acpi_temp_fallback: Option<f64> = None;
+
+    for p in paths {
+        let Some(name) = read_trimmed(p.join("name").to_string_lossy().as_ref()) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+
+        // CPU package temperature (prefer k10temp / coretemp / zenpower over acpitz)
+        if matches!(
+            lower.as_str(),
+            "k10temp" | "coretemp" | "zenpower" | "cpu_thermal"
+        ) {
+            if let Some(mc) = read_u64(&p.join("temp1_input")) {
+                let c = mc as f64 / 1000.0;
+                if (5.0..130.0).contains(&c) {
+                    out.cpu_temp_c = Some(c);
+                }
+            }
+        } else if lower == "acpitz" && acpi_temp_fallback.is_none() {
+            if let Some(mc) = read_u64(&p.join("temp1_input")) {
+                let c = mc as f64 / 1000.0;
+                if (5.0..130.0).contains(&c) {
+                    acpi_temp_fallback = Some(c);
+                }
+            }
+        }
+
+        // GPU temperature & APU/GPU power
+        if lower == "amdgpu" || lower == "nouveau" || lower == "xe" || lower == "i915" {
+            if out.gpu_temp_c.is_none() {
+                if let Some(mc) = read_u64(&p.join("temp1_input")) {
+                    let c = mc as f64 / 1000.0;
+                    if (5.0..130.0).contains(&c) {
+                        out.gpu_temp_c = Some(c);
+                    }
+                }
+            }
+            if out.soc_power_w.is_none() {
+                let uw = read_u64(&p.join("power1_average"))
+                    .or_else(|| read_u64(&p.join("power1_input")));
+                if let Some(uw) = uw {
+                    let w = uw as f64 / 1_000_000.0;
+                    if w > 0.05 && w < 450.0 {
+                        out.soc_power_w = Some(w);
+                        out.soc_power_source = Some(format!("{name} PPT"));
+                    }
+                }
+            }
+        }
+
+        // Dedicated CPU power hwmon drivers (zenpower, amd_energy, power_meter)
+        if lower == "zenpower" || lower == "amd_energy" || lower == "power_meter" {
+            let uw =
+                read_u64(&p.join("power1_input")).or_else(|| read_u64(&p.join("power1_average")));
+            if let Some(uw) = uw {
+                let w = uw as f64 / 1_000_000.0;
+                if w > 0.05 && w < 450.0 {
+                    out.soc_power_w = Some(w);
+                    out.soc_power_source = Some(name.clone());
+                }
+            }
+        }
+
+        // NVMe temperature
+        if lower == "nvme" && out.nvme_temp_c.is_none() {
+            if let Some(mc) = read_u64(&p.join("temp1_input")) {
+                let c = mc as f64 / 1000.0;
+                if (5.0..120.0).contains(&c) {
+                    out.nvme_temp_c = Some(c);
+                }
+            }
+        }
+
+        // Fan speed (prefer thinkpad / dell_smm / chassis EC fans)
+        if out.fan_rpm.is_none() {
+            if let Some(rpm) = read_u64(&p.join("fan1_input")) {
+                if rpm < 20_000 {
+                    out.fan_rpm = Some(rpm as u32);
+                }
+            }
+        }
+    }
+
+    if out.cpu_temp_c.is_none() {
+        out.cpu_temp_c = acpi_temp_fallback;
+    }
+    out
+}
+
 fn read_battery() -> Option<BatteryInfo> {
     let base = Path::new("/sys/class/power_supply");
     let entries = fs::read_dir(base).ok()?;
@@ -370,7 +611,6 @@ fn read_battery() -> Option<BatteryInfo> {
             read_trimmed(p.join("status").to_string_lossy().as_ref()).unwrap_or_else(|| "?".into());
         let capacity_pct = read_u64(&p.join("capacity")).unwrap_or(0) as u32;
 
-        // power_now is in microwatts; fallback to current_now (uA) * voltage_now (uV) / 1e12
         let power_w = if let Some(uw) = read_u64(&p.join("power_now")) {
             Some(uw as f64 / 1_000_000.0)
         } else if let (Some(ua), Some(uv)) =
@@ -420,21 +660,25 @@ fn read_cstate_totals(nr_cpus: usize) -> HashMap<String, u64> {
     totals
 }
 
-fn read_avg_freq_mhz(nr_cpus: usize) -> f64 {
-    let mut sum_khz = 0.0;
+fn read_cpu_freqs_mhz(nr_cpus: usize) -> (Vec<f64>, f64) {
+    let mut freqs = vec![0.0f64; nr_cpus];
+    let mut sum_mhz = 0.0;
     let mut count = 0usize;
-    for cpu in 0..nr_cpus {
+    for (cpu, slot) in freqs.iter_mut().enumerate() {
         let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq");
         if let Some(khz) = read_u64(Path::new(&p)) {
-            sum_khz += khz as f64;
+            let mhz = khz as f64 / 1000.0;
+            *slot = mhz;
+            sum_mhz += mhz;
             count += 1;
         }
     }
-    if count > 0 {
-        (sum_khz / count as f64) / 1000.0
+    let avg = if count > 0 {
+        sum_mhz / count as f64
     } else {
         0.0
-    }
+    };
+    (freqs, avg)
 }
 
 fn read_proc_snapshot() -> HashMap<u32, (String, u64, u64)> {

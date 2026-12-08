@@ -1,5 +1,6 @@
-//! Safe sched_ext eBPF loader, double-buffered NN weight hot-swapper,
-//! and lock-free kernel telemetry + exact p50/p95/p99 latency reader.
+//! Safe sched_ext eBPF loader, LLC/SMT/capacity topology mapper,
+//! double-buffered NN weight hot-swapper, live control updater,
+//! and lock-free kernel telemetry + exact p50/p95/p99 latency + NN X-ray reader.
 
 use anyhow::{Context, Result};
 use libbpf_rs::{Link, MapCore, MapFlags, OpenObject};
@@ -9,33 +10,58 @@ use std::mem::{size_of, MaybeUninit};
 use std::time::Instant;
 
 use crate::bpf_intf::{
-    wattdog_cpu_stats, wattdog_nn_ctrl, wattdog_nn_weights, wattdog_pid_stats,
+    wattdog_cpu_stats, wattdog_cpu_topo, wattdog_nn_ctrl, wattdog_nn_weights, wattdog_pid_stats,
     WATTDOG_LAT_BUCKETS, WATTDOG_MAX_CPUS,
 };
 use crate::bpf_skel::{BpfSkel, BpfSkelBuilder};
-use crate::nn::NnWeights;
-use crate::telemetry::detect_smt_siblings;
+use crate::nn::{NnWeights, NN_IN, NN_OUT};
+use crate::telemetry::detect_cpu_topology;
 
 /// Upper bound in microseconds for each of the 16 log2 latency buckets in `wattdog.bpf.c`.
-const LAT_BUCKET_BOUNDS_US: [f64; 16] = [
+pub const LAT_BUCKET_BOUNDS_US: [f64; 16] = [
     16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0,
     65536.0, 131072.0, 262144.0, 524288.0,
 ];
 
+pub const LAT_BUCKET_LABELS: [&str; 16] = [
+    "<16", "32", "64", "128", "256", "512", "1m", "2m", "4m", "8m", "16m", "32m", "64m", "128m",
+    "256m", "512m",
+];
+
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct KernelCpuSnapshot {
+    pub cpu: usize,
+    pub is_busy: bool,
+    pub util_pct: f64,
+    pub last_perf: u32,
+    pub last_pack_bias: i32,
+    pub last_lat_us: u32,
+    pub last_slice_us: u32,
+    pub dispatches_delta: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct KernelStatsDelta {
     pub dispatches: u64,
     pub packed: u64,
     pub spread: u64,
     pub nn_inferences: u64,
     pub avg_perf: f64,
+    pub avg_slice_ms: f64,
     pub lat_guard_trips: u64,
+    pub preempt_kicks: u64,
     pub wakeups: u64,
     pub pack_ratio_pct: f64,
     pub p50_lat_us: f64,
     pub p95_lat_us: f64,
     pub p99_lat_us: f64,
     pub last_pack_bias: i32,
+    pub lat_hist: [u64; 16],
+    pub avg_feat: [i32; NN_IN],
+    pub avg_out: [i32; NN_OUT],
+    pub per_cpu: Vec<KernelCpuSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +79,9 @@ pub struct SchedulerConfig {
     pub perf_min: u32,
     pub perf_max: u32,
     pub lat_guard_us: u64,
-    pub slice_us: u64,
+    pub slice_min_us: u64,
+    pub slice_max_us: u64,
+    pub power_pressure: u32,
     pub nn_enabled: bool,
 }
 
@@ -63,7 +91,9 @@ impl Default for SchedulerConfig {
             perf_min: 160,
             perf_max: 1024,
             lat_guard_us: 2000,
-            slice_us: 5000,
+            slice_min_us: 1500,
+            slice_max_us: 10_000,
+            power_pressure: 256,
             nn_enabled: true,
         }
     }
@@ -76,7 +106,8 @@ pub struct WattdogScheduler<'obj> {
     active_slot: u32,
     ctrl: wattdog_nn_ctrl,
     prev_totals: AggregatedCpuStats,
-    prev_pid_stats: HashMap<u32, (u64, u64)>, // pid -> (wakeups, runtime_ns)
+    prev_per_cpu_disp: Vec<u64>,
+    prev_pid_stats: HashMap<u32, (u64, u64)>,
     prev_pid_time: Instant,
 }
 
@@ -88,10 +119,16 @@ struct AggregatedCpuStats {
     nn_inferences: u64,
     perf_sum: u64,
     perf_samples: u64,
+    slice_sum_ns: u64,
+    slice_samples: u64,
     lat_guard_trips: u64,
+    preempt_kicks: u64,
     wakeups: u64,
     lat_hist: [u64; 16],
     last_pack_bias: i32,
+    avg_feat: [i32; NN_IN],
+    avg_out: [i32; NN_OUT],
+    per_cpu_raw: Vec<(bool, u32, u32, i32, u32, u32, u64)>,
 }
 
 fn as_bytes<T>(val: &T) -> &[u8] {
@@ -106,14 +143,13 @@ fn from_bytes<T: Copy>(bytes: &[u8]) -> Option<T> {
 }
 
 impl<'obj> WattdogScheduler<'obj> {
-    /// Load, verify, initialize topology & NN weights, and attach `wattdog` to `sched_ext`.
+    /// Load, verify, initialize LLC/SMT/capacity topology & NN weights, and attach `wattdog` to `sched_ext`.
     pub fn attach(
         open_object: &'obj mut MaybeUninit<OpenObject>,
         nr_cpus: usize,
         initial_weights: &NnWeights,
         cfg: &SchedulerConfig,
     ) -> Result<Self> {
-        // Silence benign libbpf compat-member notices so CLI & TUI stay spotless
         libbpf_rs::set_print(None);
 
         let builder = BpfSkelBuilder::default();
@@ -125,15 +161,20 @@ impl<'obj> WattdogScheduler<'obj> {
         let mut skel = scx_ops_load!(open_skel, wattdog_ops, uei)
             .context("failed to load/verify wattdog BPF program (need CAP_BPF + CAP_SYS_ADMIN / sudo)")?;
 
-        // 1. Populate SMT sibling topology map from real sysfs
-        let siblings = detect_smt_siblings(nr_cpus);
-        for (cpu, &sib) in siblings.iter().enumerate().take(WATTDOG_MAX_CPUS as usize) {
-            let key = (cpu as u32).to_ne_bytes();
-            let val = sib.to_ne_bytes();
+        // 1. Populate full LLC / SMT / physical core / capacity topology map from sysfs
+        let topo = detect_cpu_topology(nr_cpus);
+        for entry in topo.iter().take(WATTDOG_MAX_CPUS as usize) {
+            let key = (entry.cpu as u32).to_ne_bytes();
+            let val = wattdog_cpu_topo {
+                smt_sibling: entry.smt_sibling,
+                llc_id: entry.llc_id,
+                core_id: entry.core_id,
+                capacity: entry.capacity,
+            };
             skel.maps
-                .smt_sibling_map
-                .update(&key, &val, MapFlags::ANY)
-                .context("updating smt_sibling_map")?;
+                .cpu_topo_map
+                .update(&key, as_bytes(&val), MapFlags::ANY)
+                .context("updating cpu_topo_map")?;
         }
 
         // 2. Write initial quantized Q10 NN weights into both double-buffer slots
@@ -146,15 +187,22 @@ impl<'obj> WattdogScheduler<'obj> {
         }
 
         // 3. Write live control block
+        let pmin = cfg.perf_min.clamp(64, 1024);
+        let pmax = cfg.perf_max.clamp(pmin, 1024);
+        let smin = cfg.slice_min_us.clamp(500, 20_000) * 1000;
+        let smax = cfg.slice_max_us.clamp(cfg.slice_min_us, 40_000) * 1000;
         let ctrl = wattdog_nn_ctrl {
             active_slot: 0,
             nn_enabled: u32::from(cfg.nn_enabled),
-            perf_min: cfg.perf_min.clamp(64, 1024),
-            perf_max: cfg.perf_max.clamp(128, 1024),
+            perf_min: pmin,
+            perf_max: pmax,
             lat_guard_ns: cfg.lat_guard_us * 1000,
-            slice_ns: cfg.slice_us * 1000,
+            slice_min_ns: smin,
+            slice_max_ns: smax,
+            power_pressure: cfg.power_pressure.min(1024),
             generation: 0,
             nr_cpus: nr_cpus as u32,
+            pad: 0,
         };
         skel.maps
             .nn_ctrl_map
@@ -172,10 +220,17 @@ impl<'obj> WattdogScheduler<'obj> {
             active_slot: 0,
             ctrl,
             prev_totals: AggregatedCpuStats::default(),
+            prev_per_cpu_disp: vec![0; nr_cpus],
             prev_pid_stats: HashMap::new(),
             prev_pid_time: Instant::now(),
         };
-        sched.prev_totals = sched.read_raw_totals();
+        let initial = sched.read_raw_totals();
+        for (i, row) in initial.per_cpu_raw.iter().enumerate() {
+            if i < sched.prev_per_cpu_disp.len() {
+                sched.prev_per_cpu_disp[i] = row.6;
+            }
+        }
+        sched.prev_totals = initial;
         Ok(sched)
     }
 
@@ -193,27 +248,61 @@ impl<'obj> WattdogScheduler<'obj> {
         self.active_slot = next_slot;
         self.ctrl.active_slot = next_slot;
         self.ctrl.generation = generation;
-        self.skel
-            .maps
-            .nn_ctrl_map
-            .update(&0u32.to_ne_bytes(), as_bytes(&self.ctrl), MapFlags::ANY)
-            .context("flipping active_slot in nn_ctrl_map")?;
-        Ok(())
+        self.push_ctrl()
     }
 
-    /// Enable or disable the in-kernel NN live (for instant A/B comparison).
+    /// Atomically update live bounds, latency guardrail, and AC/Battery/thermal pressure
+    /// in the kernel control map without restarting the scheduler.
+    pub fn update_ctrl_live(
+        &mut self,
+        perf_min: u32,
+        perf_max: u32,
+        lat_guard_us: u64,
+        slice_min_us: u64,
+        slice_max_us: u64,
+        power_pressure: u32,
+    ) -> Result<()> {
+        let pmin = perf_min.clamp(64, 1024);
+        let pmax = perf_max.clamp(pmin, 1024);
+        let smin = slice_min_us.clamp(500, 20_000) * 1000;
+        let smax = slice_max_us.clamp(slice_min_us, 40_000) * 1000;
+        let lg = lat_guard_us * 1000;
+        let pp = power_pressure.min(1024);
+
+        if self.ctrl.perf_min == pmin
+            && self.ctrl.perf_max == pmax
+            && self.ctrl.lat_guard_ns == lg
+            && self.ctrl.slice_min_ns == smin
+            && self.ctrl.slice_max_ns == smax
+            && self.ctrl.power_pressure == pp
+        {
+            return Ok(());
+        }
+
+        self.ctrl.perf_min = pmin;
+        self.ctrl.perf_max = pmax;
+        self.ctrl.lat_guard_ns = lg;
+        self.ctrl.slice_min_ns = smin;
+        self.ctrl.slice_max_ns = smax;
+        self.ctrl.power_pressure = pp;
+        self.push_ctrl()
+    }
+
     pub fn set_nn_enabled(&mut self, enabled: bool) -> Result<()> {
         self.ctrl.nn_enabled = u32::from(enabled);
-        self.skel
-            .maps
-            .nn_ctrl_map
-            .update(&0u32.to_ne_bytes(), as_bytes(&self.ctrl), MapFlags::ANY)
-            .context("updating nn_enabled")?;
-        Ok(())
+        self.push_ctrl()
     }
 
     pub fn nn_enabled(&self) -> bool {
         self.ctrl.nn_enabled != 0
+    }
+
+    fn push_ctrl(&mut self) -> Result<()> {
+        self.skel
+            .maps
+            .nn_ctrl_map
+            .update(&0u32.to_ne_bytes(), as_bytes(&self.ctrl), MapFlags::ANY)
+            .context("updating nn_ctrl_map")
     }
 
     /// Check if the kernel evicted the scheduler via sched_ext watchdog/exit.
@@ -226,8 +315,8 @@ impl<'obj> WattdogScheduler<'obj> {
         Ok(())
     }
 
-    /// Read delta kernel statistics and exact p50/p95/p99 scheduling latencies
-    /// since the previous call.
+    /// Read delta kernel statistics, exact p50/p95/p99 scheduling latencies,
+    /// full 16-bucket histogram, per-CPU live telemetry, and live NN X-ray features/outputs.
     pub fn read_stats_delta(&mut self) -> KernelStatsDelta {
         let cur = self.read_raw_totals();
         let prev = &self.prev_totals;
@@ -238,7 +327,10 @@ impl<'obj> WattdogScheduler<'obj> {
         let nn_inferences = cur.nn_inferences.saturating_sub(prev.nn_inferences);
         let perf_sum = cur.perf_sum.saturating_sub(prev.perf_sum);
         let perf_samples = cur.perf_samples.saturating_sub(prev.perf_samples);
+        let slice_sum_ns = cur.slice_sum_ns.saturating_sub(prev.slice_sum_ns);
+        let slice_samples = cur.slice_samples.saturating_sub(prev.slice_samples);
         let lat_guard_trips = cur.lat_guard_trips.saturating_sub(prev.lat_guard_trips);
+        let preempt_kicks = cur.preempt_kicks.saturating_sub(prev.preempt_kicks);
         let wakeups = cur.wakeups.saturating_sub(prev.wakeups);
 
         let mut d_hist = [0u64; 16];
@@ -248,6 +340,11 @@ impl<'obj> WattdogScheduler<'obj> {
 
         let avg_perf = if perf_samples > 0 {
             perf_sum as f64 / perf_samples as f64
+        } else {
+            0.0
+        };
+        let avg_slice_ms = if slice_samples > 0 {
+            (slice_sum_ns as f64 / slice_samples as f64) / 1_000_000.0
         } else {
             0.0
         };
@@ -262,6 +359,29 @@ impl<'obj> WattdogScheduler<'obj> {
         let p95_lat_us = histogram_percentile(&d_hist, 0.95);
         let p99_lat_us = histogram_percentile(&d_hist, 0.99);
         let last_pack_bias = cur.last_pack_bias;
+        let avg_feat = cur.avg_feat;
+        let avg_out = cur.avg_out;
+
+        let mut per_cpu = Vec::with_capacity(cur.per_cpu_raw.len());
+        for (cpu, &(is_busy, last_util, last_perf, last_pack_bias, last_lat_us, last_slice_us, disp)) in
+            cur.per_cpu_raw.iter().enumerate()
+        {
+            let prev_d = self.prev_per_cpu_disp.get(cpu).copied().unwrap_or(0);
+            let dispatches_delta = disp.saturating_sub(prev_d);
+            if cpu < self.prev_per_cpu_disp.len() {
+                self.prev_per_cpu_disp[cpu] = disp;
+            }
+            per_cpu.push(KernelCpuSnapshot {
+                cpu,
+                is_busy,
+                util_pct: ((last_util as f64) / 1024.0 * 100.0).clamp(0.0, 100.0),
+                last_perf,
+                last_pack_bias,
+                last_lat_us,
+                last_slice_us,
+                dispatches_delta,
+            });
+        }
 
         self.prev_totals = cur;
 
@@ -271,13 +391,19 @@ impl<'obj> WattdogScheduler<'obj> {
             spread,
             nn_inferences,
             avg_perf,
+            avg_slice_ms,
             lat_guard_trips,
+            preempt_kicks,
             wakeups,
             pack_ratio_pct,
             p50_lat_us,
             p95_lat_us,
             p99_lat_us,
             last_pack_bias,
+            lat_hist: d_hist,
+            avg_feat,
+            avg_out,
+            per_cpu,
         }
     }
 
@@ -366,6 +492,9 @@ impl<'obj> WattdogScheduler<'obj> {
 
         let mut bias_sum = 0i64;
         let mut bias_cnt = 0i64;
+        let mut feat_sum = [0i64; NN_IN];
+        let mut out_sum = [0i64; NN_OUT];
+
         for buf in per_cpu.iter().take(self.nr_cpus.max(1)) {
             if let Some(st) = from_bytes::<wattdog_cpu_stats>(buf) {
                 agg.dispatches += st.dispatches;
@@ -374,19 +503,43 @@ impl<'obj> WattdogScheduler<'obj> {
                 agg.nn_inferences += st.nn_inferences;
                 agg.perf_sum += st.perf_sum;
                 agg.perf_samples += st.perf_samples;
+                agg.slice_sum_ns += st.slice_sum_ns;
+                agg.slice_samples += st.slice_samples;
                 agg.lat_guard_trips += st.lat_guard_trips;
+                agg.preempt_kicks += st.preempt_kicks;
                 agg.wakeups += st.wakeups;
                 for i in 0..(WATTDOG_LAT_BUCKETS as usize) {
                     agg.lat_hist[i] += st.lat_hist[i];
                 }
                 if st.nn_inferences > 0 {
                     bias_sum += st.last_pack_bias as i64;
+                    for i in 0..NN_IN {
+                        feat_sum[i] += st.last_feat[i] as i64;
+                    }
+                    for k in 0..NN_OUT {
+                        out_sum[k] += st.last_out[k] as i64;
+                    }
                     bias_cnt += 1;
                 }
+                agg.per_cpu_raw.push((
+                    st.is_busy != 0,
+                    st.last_util,
+                    st.last_perf,
+                    st.last_pack_bias,
+                    st.last_lat_us,
+                    st.last_slice_us,
+                    st.dispatches,
+                ));
             }
         }
         if bias_cnt > 0 {
             agg.last_pack_bias = (bias_sum / bias_cnt) as i32;
+            for i in 0..NN_IN {
+                agg.avg_feat[i] = (feat_sum[i] / bias_cnt) as i32;
+            }
+            for k in 0..NN_OUT {
+                agg.avg_out[k] = (out_sum[k] / bias_cnt) as i32;
+            }
         }
         agg
     }

@@ -1,143 +1,334 @@
-//! Reproducible benchmark harness comparing Stock Linux vs Wattdog's in-kernel NN
-//! across Idle, Interactive Burst, Compute Throughput, and Mixed workloads.
-//! Measures real hardware Watts (RAPL/Battery), Total Joules, Wall Time, C3 %, and p99 Latency.
+//! Reproducible interleaved A/B benchmark harness comparing Stock Linux vs Wattdog's
+//! in-kernel `sched_ext` neural network across Idle, Interactive Burst, IPC Ping-Pong,
+//! Fixed Compute Throughput, and Mixed BG+UI workloads.
+//!
+//! Measures real hardware Watts (RAPL/Battery/hwmon), Total Joules, Wall Time,
+//! Energy-Delay Product (EDP = Joules * Wall Time), Deep-C %, and p99 Latency.
 
 use anyhow::Result;
 use libbpf_rs::OpenObject;
+use serde::Serialize;
 use std::hint::black_box;
 use std::mem::MaybeUninit;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::nn::{EvalMetrics, NnWeights, OnlineCmaEs};
+use crate::nn::{EvalMetrics, NnWeights, OnlineCmaEs, PowerProfile};
 use crate::scheduler::{SchedulerConfig, WattdogScheduler};
 use crate::telemetry::TelemetryReader;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct WorkloadResult {
-    pub name: &'static str,
+    pub name: String,
     pub wall_secs: f64,
     pub avg_watts: f64,
     pub joules: f64,
+    pub edp: f64,
     pub c3_pct: f64,
     pub p99_lat_us: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BenchComparison {
-    pub workload: &'static str,
+    pub workload: String,
     pub stock: WorkloadResult,
     pub wattdog: WorkloadResult,
 }
 
-pub fn run_benchmark(
-    duration_secs: u64,
-    warmup_secs: u64,
-    lat_budget_us: u64,
-    initial_weights: NnWeights,
-    markdown: bool,
-) -> Result<()> {
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KernelBenchSummary {
+    pub nn_inferences: u64,
+    pub dispatches: u64,
+    pub avg_perf: f64,
+    pub avg_slice_ms: f64,
+    pub pack_ratio_pct: f64,
+    pub guard_trips: u64,
+    pub preempt_kicks: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchReport {
+    pub nr_cpus: usize,
+    pub power_source: String,
+    pub profile: PowerProfile,
+    pub rounds: usize,
+    pub duration_secs: u64,
+    pub comparisons: Vec<BenchComparison>,
+    pub kernel: KernelBenchSummary,
+}
+
+pub struct BenchOptions<'a> {
+    pub duration_secs: u64,
+    pub warmup_secs: u64,
+    pub rounds: usize,
+    pub cooldown_secs: u64,
+    pub lat_budget_us: u64,
+    pub profile: PowerProfile,
+    pub initial_weights: NnWeights,
+    pub save_weights_path: Option<&'a Path>,
+    pub markdown: bool,
+    pub json: bool,
+}
+
+pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
     let mut tel = TelemetryReader::new();
     let nr_cpus = tel.nr_cpus();
-    let _ = tel.sample(); // prime deltas
+    let rounds = opts.rounds.max(1);
+    let _ = tel.sample_fast();
     thread::sleep(Duration::from_millis(250));
-
-    println!("wattdog bench — comparing Stock Linux vs In-Kernel sched_ext NN");
-    println!(
-        "CPUs: {nr_cpus} | Power source: {} | Window: {duration_secs}s per workload\n",
-        if tel.has_rapl() { "RAPL" } else { "Battery/fallback" }
-    );
-
-    println!("[1/2] Measuring Stock Linux scheduler (baseline)...");
-    let stock_results = run_suite(&mut tel, duration_secs, nr_cpus);
-
-    println!("\n[2/2] Attaching Wattdog in-kernel NN (sched_ext)...");
-    let mut open_obj = MaybeUninit::<OpenObject>::uninit();
-    let cfg = SchedulerConfig {
-        lat_guard_us: lat_budget_us,
-        ..Default::default()
+    let probe_hw = tel.sample_fast();
+    let power_source = if tel.has_rapl() {
+        "RAPL".to_string()
+    } else {
+        probe_hw.primary_source.clone()
     };
-    let mut sched = WattdogScheduler::attach(&mut open_obj, nr_cpus, &initial_weights, &cfg)?;
 
-    if warmup_secs > 0 {
-        println!("      Online CMA-ES warmup ({warmup_secs}s)...");
-        let mut cma = OnlineCmaEs::new(initial_weights, lat_budget_us as f64, 0x5741_5454);
-        let start = Instant::now();
+    if !opts.json {
+        println!(
+            "wattdog bench — Stock Linux vs In-Kernel sched_ext NN (10->16->3 Q10 | profile={})",
+            opts.profile.label()
+        );
+        println!(
+            "CPUs: {nr_cpus} | Power: {power_source} | Window: {}s/workload | Rounds: {rounds}\n",
+            opts.duration_secs
+        );
+    }
+
+    let (pmin, pmax, lg, smin, smax) = opts.profile.bounds(opts.lat_budget_us);
+    let pwr_press = opts
+        .profile
+        .power_pressure(probe_hw.on_battery, probe_hw.hwmon.cpu_temp_c);
+
+    // Optional one-time online CMA-ES warmup before interleaved A/B rounds
+    let mut trained_weights = opts.initial_weights.clone();
+    if opts.warmup_secs > 0 {
+        if !opts.json {
+            println!(
+                "[warmup] Attaching Wattdog for {}s online Antithetic CMA-ES calibration...",
+                opts.warmup_secs
+            );
+        }
+        let mut open_obj = MaybeUninit::<OpenObject>::uninit();
+        let cfg = SchedulerConfig {
+            perf_min: pmin,
+            perf_max: pmax,
+            lat_guard_us: lg,
+            slice_min_us: smin,
+            slice_max_us: smax,
+            power_pressure: pwr_press,
+            nn_enabled: true,
+        };
+        let mut sched =
+            WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
+        let mut cma = OnlineCmaEs::new(trained_weights.clone(), lg as f64, 0x5741_5454);
         let _ = sched.hot_swap_weights(&cma.current_candidate(), 0);
         let _ = sched.read_stats_delta();
-        let _ = tel.sample();
+        let _ = tel.sample_fast();
 
-        while start.elapsed() < Duration::from_secs(warmup_secs) {
-            // Generate light mixed traffic during warmup so CMA-ES sees realistic dynamics
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(opts.warmup_secs) {
             let _ = run_interactive_probe(Duration::from_millis(900), 2);
-            let hw = tel.sample();
+            let hw = tel.sample_fast();
             let ks = sched.read_stats_delta();
             let watts = hw.primary_watts.unwrap_or(10.0);
-            let (next_w, _, _) = cma.report_and_next(EvalMetrics {
+            let (next_w, _, rejected) = cma.report_and_next(EvalMetrics {
                 avg_watts: watts,
                 p99_lat_us: ks.p99_lat_us,
                 guard_trips: ks.lat_guard_trips,
                 c3_pct: hw.deepest_cstate_pct,
+                active_util_frac: hw.c0_active_pct / 100.0,
             });
-            let _ = sched.hot_swap_weights(&next_w, cma.generation);
+            let target = if rejected { &cma.best_weights } else { &next_w };
+            let _ = sched.hot_swap_weights(target, cma.generation);
         }
-        // Lock in best discovered weights for clean apples-to-apples benchmark
-        let _ = sched.hot_swap_weights(&cma.best_weights, cma.generation);
-        println!(
-            "      Warmup complete (gen {}, best loss {:.2}). Running workloads...",
-            cma.generation, cma.best_loss
-        );
+        trained_weights = cma.best_weights.clone();
+        if let Some(save_path) = opts.save_weights_path {
+            let _ = trained_weights.save_profile(save_path, cma.generation, cma.best_loss);
+        }
+        if !opts.json {
+            println!(
+                "         Warmup complete (gen {}, best loss {:.2}). Detaching for clean A/B...\n",
+                cma.generation, cma.best_loss
+            );
+        }
+        drop(sched);
+        if opts.cooldown_secs > 0 {
+            thread::sleep(Duration::from_secs(opts.cooldown_secs));
+        }
     }
 
-    let wattdog_results = run_suite(&mut tel, duration_secs, nr_cpus);
-    drop(sched);
+    let mut stock_rounds: Vec<Vec<WorkloadResult>> = Vec::with_capacity(rounds);
+    let mut wattdog_rounds: Vec<Vec<WorkloadResult>> = Vec::with_capacity(rounds);
+    let mut ksummary = KernelBenchSummary::default();
+    let mut perf_acc = 0.0;
+    let mut slice_acc = 0.0;
+    let mut pack_acc = 0.0;
 
-    let comparisons: Vec<BenchComparison> = stock_results
+    for r in 0..rounds {
+        // Alternate Stock-first vs Wattdog-first across rounds to cancel thermal drift!
+        let stock_first = r % 2 == 0;
+        let run_stock = |tel: &mut TelemetryReader| -> Vec<WorkloadResult> {
+            if !opts.json {
+                println!("[round {}/{}] Measuring Stock Linux (EEVDF)...", r + 1, rounds);
+            }
+            run_suite(tel, opts.duration_secs, nr_cpus, !opts.json)
+        };
+
+        let mut run_wattdog = |tel: &mut TelemetryReader| -> Result<Vec<WorkloadResult>> {
+            if !opts.json {
+                println!(
+                    "[round {}/{}] Measuring Wattdog In-Kernel NN...",
+                    r + 1,
+                    rounds
+                );
+            }
+            let mut open_obj = MaybeUninit::<OpenObject>::uninit();
+            let cfg = SchedulerConfig {
+                perf_min: pmin,
+                perf_max: pmax,
+                lat_guard_us: lg,
+                slice_min_us: smin,
+                slice_max_us: smax,
+                power_pressure: pwr_press,
+                nn_enabled: true,
+            };
+            let mut sched =
+                WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
+            let _ = sched.read_stats_delta();
+            let res = run_suite(tel, opts.duration_secs, nr_cpus, !opts.json);
+            let ks = sched.read_stats_delta();
+            ksummary.nn_inferences += ks.nn_inferences;
+            ksummary.dispatches += ks.dispatches;
+            ksummary.guard_trips += ks.lat_guard_trips;
+            ksummary.preempt_kicks += ks.preempt_kicks;
+            perf_acc += ks.avg_perf;
+            slice_acc += ks.avg_slice_ms;
+            pack_acc += ks.pack_ratio_pct;
+            drop(sched);
+            Ok(res)
+        };
+
+        if stock_first {
+            stock_rounds.push(run_stock(&mut tel));
+            if opts.cooldown_secs > 0 {
+                thread::sleep(Duration::from_secs(opts.cooldown_secs));
+            }
+            wattdog_rounds.push(run_wattdog(&mut tel)?);
+        } else {
+            wattdog_rounds.push(run_wattdog(&mut tel)?);
+            if opts.cooldown_secs > 0 {
+                thread::sleep(Duration::from_secs(opts.cooldown_secs));
+            }
+            stock_rounds.push(run_stock(&mut tel));
+        }
+
+        if r + 1 < rounds && opts.cooldown_secs > 0 {
+            thread::sleep(Duration::from_secs(opts.cooldown_secs));
+        }
+    }
+
+    ksummary.avg_perf = perf_acc / rounds as f64;
+    ksummary.avg_slice_ms = slice_acc / rounds as f64;
+    ksummary.pack_ratio_pct = pack_acc / rounds as f64;
+
+    let stock_avg = average_rounds(&stock_rounds);
+    let wattdog_avg = average_rounds(&wattdog_rounds);
+
+    let comparisons: Vec<BenchComparison> = stock_avg
         .into_iter()
-        .zip(wattdog_results)
+        .zip(wattdog_avg)
         .map(|(stock, wattdog)| BenchComparison {
-            workload: stock.name,
+            workload: stock.name.clone(),
             stock,
             wattdog,
         })
         .collect();
 
-    println!();
-    if markdown {
-        print_markdown(&comparisons);
+    let report = BenchReport {
+        nr_cpus,
+        power_source,
+        profile: opts.profile,
+        rounds,
+        duration_secs: opts.duration_secs,
+        comparisons,
+        kernel: ksummary,
+    };
+
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if opts.markdown {
+        println!();
+        print_markdown(&report);
     } else {
-        print_table(&comparisons);
+        println!();
+        print_table(&report);
     }
 
     Ok(())
 }
 
-fn run_suite(tel: &mut TelemetryReader, secs: u64, nr_cpus: usize) -> Vec<WorkloadResult> {
+fn average_rounds(rounds: &[Vec<WorkloadResult>]) -> Vec<WorkloadResult> {
+    let n = rounds.len().max(1) as f64;
+    let count = rounds.first().map(|v| v.len()).unwrap_or(0);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let name = rounds[0][i].name.clone();
+        let wall_secs = rounds.iter().map(|r| r[i].wall_secs).sum::<f64>() / n;
+        let avg_watts = rounds.iter().map(|r| r[i].avg_watts).sum::<f64>() / n;
+        let joules = rounds.iter().map(|r| r[i].joules).sum::<f64>() / n;
+        let edp = rounds.iter().map(|r| r[i].edp).sum::<f64>() / n;
+        let c3_pct = rounds.iter().map(|r| r[i].c3_pct).sum::<f64>() / n;
+        let p99_lat_us = rounds.iter().map(|r| r[i].p99_lat_us).sum::<f64>() / n;
+        out.push(WorkloadResult {
+            name,
+            wall_secs,
+            avg_watts,
+            joules,
+            edp,
+            c3_pct,
+            p99_lat_us,
+        });
+    }
+    out
+}
+
+fn run_suite(
+    tel: &mut TelemetryReader,
+    secs: u64,
+    nr_cpus: usize,
+    verbose: bool,
+) -> Vec<WorkloadResult> {
     let dur = Duration::from_secs(secs.max(2));
     let mut out = Vec::new();
 
     // 1. Idle sit
-    out.push(measure_workload(tel, "idle", || {
+    out.push(measure_workload(tel, "idle", verbose, || {
         thread::sleep(dur);
         0.0
     }));
 
-    // 2. Interactive periodic bursts (measures timer/wakeup scheduling jitter p99)
-    out.push(measure_workload(tel, "interactive-burst", || {
+    // 2. Interactive periodic bursts (timer/wakeup scheduling jitter p99)
+    out.push(measure_workload(tel, "interactive-burst", verbose, || {
         run_interactive_probe(dur, 4)
     }));
 
-    // 3. Parallel compute throughput (fixed work -> compares real wall time + Joules!)
+    // 3. IPC ping-pong (synchronous wakeup chain under light background load)
+    out.push(measure_workload(tel, "ipc-pingpong", verbose, || {
+        run_ipc_pingpong(dur)
+    }));
+
+    // 4. Parallel compute throughput (fixed work -> real wall time, Joules & EDP!)
     let threads = (nr_cpus / 2).clamp(2, 8);
-    out.push(measure_workload(tel, "compute-fixed", || {
+    out.push(measure_workload(tel, "compute-fixed", verbose, || {
         run_fixed_compute(threads, 450_000_000);
         0.0
     }));
 
-    // 4. Mixed background batch + foreground interactive latency probe
-    out.push(measure_workload(tel, "mixed-bg+ui", || {
+    // 5. Mixed background batch + foreground interactive latency probe
+    out.push(measure_workload(tel, "mixed-bg+ui", verbose, || {
         let stop = Arc::new(AtomicBool::new(false));
         let mut bg = Vec::new();
         for t in 0..threads.min(4) {
@@ -167,31 +358,35 @@ fn run_suite(tel: &mut TelemetryReader, secs: u64, nr_cpus: usize) -> Vec<Worklo
 fn measure_workload<F: FnOnce() -> f64>(
     tel: &mut TelemetryReader,
     name: &'static str,
+    verbose: bool,
     f: F,
 ) -> WorkloadResult {
-    // Prime counters cleanly
-    let _ = tel.sample();
+    let _ = tel.sample_fast();
     let t0 = Instant::now();
     let p99_us = f();
     let wall_secs = t0.elapsed().as_secs_f64().max(0.05);
-    let hw = tel.sample();
+    let hw = tel.sample_fast();
     let avg_watts = hw.primary_watts.unwrap_or(0.0);
     let joules = avg_watts * wall_secs;
-    println!(
-        "  - {:18} wall={:5.2}s  avg={:5.2}W  energy={:6.2}J  deep-C={:5.1}%  p99={:6.0}us",
-        name, wall_secs, avg_watts, joules, hw.deepest_cstate_pct, p99_us
-    );
+    let edp = joules * wall_secs;
+    if verbose {
+        println!(
+            "  - {:18} wall={:5.2}s  avg={:5.2}W  energy={:6.2}J  EDP={:6.1}  deep-C={:5.1}%  p99={:6.0}us",
+            name, wall_secs, avg_watts, joules, edp, hw.deepest_cstate_pct, p99_us
+        );
+    }
     WorkloadResult {
-        name,
+        name: name.to_string(),
         wall_secs,
         avg_watts,
         joules,
+        edp,
         c3_pct: hw.deepest_cstate_pct,
         p99_lat_us: p99_us,
     }
 }
 
-/// Spawns `threads` interactive workers that sleep 4ms and wake up for a ~200us burst,
+/// Spawns `threads` interactive workers that sleep 4ms and wake up for a ~180us burst,
 /// recording exact wakeup overshoot latency (us) and returning the combined p99.
 fn run_interactive_probe(duration: Duration, threads: usize) -> f64 {
     let target_sleep = Duration::from_millis(4);
@@ -209,7 +404,6 @@ fn run_interactive_probe(duration: Duration, threads: usize) -> f64 {
                 let overshoot = elapsed.saturating_sub(target_sleep).as_secs_f64() * 1_000_000.0;
                 overshoots_us.push(overshoot);
 
-                // Short interactive compute burst (~150-200us)
                 let b0 = Instant::now();
                 while b0.elapsed() < Duration::from_micros(180) {
                     acc = acc.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
@@ -226,12 +420,52 @@ fn run_interactive_probe(duration: Duration, threads: usize) -> f64 {
             all.append(&mut v);
         }
     }
-    if all.is_empty() {
+    percentile_f64(&mut all, 0.99)
+}
+
+/// Synchronous IPC ping-pong between two threads (mimicking compositor <-> client / PipeWire),
+/// returning p99 round-trip latency in microseconds.
+fn run_ipc_pingpong(duration: Duration) -> f64 {
+    let (tx_a, rx_b) = mpsc::sync_channel::<Instant>(1);
+    let (tx_b, rx_a) = mpsc::sync_channel::<Instant>(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+
+    let pong = thread::spawn(move || {
+        while !s2.load(Ordering::Relaxed) {
+            match rx_b.recv_timeout(Duration::from_millis(20)) {
+                Ok(ts) => {
+                    let _ = tx_b.send(ts);
+                }
+                Err(_) => continue,
+            }
+        }
+    });
+
+    let start = Instant::now();
+    let mut rtts_us = Vec::with_capacity(4096);
+    while start.elapsed() < duration {
+        let t0 = Instant::now();
+        if tx_a.send(t0).is_ok() {
+            if let Ok(ts) = rx_a.recv_timeout(Duration::from_millis(50)) {
+                rtts_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+        }
+        thread::sleep(Duration::from_micros(400));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = pong.join();
+    percentile_f64(&mut rtts_us, 0.99)
+}
+
+fn percentile_f64(vals: &mut [f64], q: f64) -> f64 {
+    if vals.is_empty() {
         return 0.0;
     }
-    all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let idx = ((all.len() as f64) * 0.99).ceil() as usize;
-    all[idx.saturating_sub(1).min(all.len() - 1)]
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((vals.len() as f64) * q).ceil() as usize;
+    vals[idx.saturating_sub(1).min(vals.len() - 1)]
 }
 
 fn run_fixed_compute(threads: usize, iters_per_thread: u64) {
@@ -261,15 +495,15 @@ fn pct_delta(base: f64, cur: f64) -> String {
     format!("{d:+.1}%")
 }
 
-fn print_table(rows: &[BenchComparison]) {
+fn print_table(report: &BenchReport) {
     println!(
-        "{:<18} | {:>13} | {:>13} | {:>13} | {:>11} | {:>11}",
-        "Workload", "Avg Watts", "Total Joules", "Wall Time", "Deep C %", "p99 Lat"
+        "{:<18} | {:>13} | {:>13} | {:>13} | {:>11} | {:>11} | {:>11}",
+        "Workload", "Avg Watts", "Total Joules", "Wall Time", "EDP Δ", "Deep C %", "p99 Lat"
     );
-    println!("{}", "-".repeat(94));
-    for r in rows {
+    println!("{}", "-".repeat(108));
+    for r in &report.comparisons {
         println!(
-            "{:<18} | {:5.2}->{:5.2}W | {:5.1}->{:5.1}J | {:4.2}->{:4.2}s | {:4.1}->{:4.1}% | {:4.0}->{:4.0}us",
+            "{:<18} | {:5.2}->{:5.2}W | {:5.1}->{:5.1}J | {:4.2}->{:4.2}s | {:>11} | {:4.1}->{:4.1}% | {:4.0}->{:4.0}us",
             r.workload,
             r.stock.avg_watts,
             r.wattdog.avg_watts,
@@ -277,34 +511,48 @@ fn print_table(rows: &[BenchComparison]) {
             r.wattdog.joules,
             r.stock.wall_secs,
             r.wattdog.wall_secs,
+            pct_delta(r.stock.edp, r.wattdog.edp),
             r.stock.c3_pct,
             r.wattdog.c3_pct,
             r.stock.p99_lat_us,
             r.wattdog.p99_lat_us,
         );
         println!(
-            "{:<18} | {:>13} | {:>13} | {:>13} | {:>11} | {:>11}",
+            "{:<18} | {:>13} | {:>13} | {:>13} | {:>11} | {:>11} | {:>11}",
             "  delta",
             pct_delta(r.stock.avg_watts, r.wattdog.avg_watts),
             pct_delta(r.stock.joules, r.wattdog.joules),
             pct_delta(r.stock.wall_secs, r.wattdog.wall_secs),
+            "",
             format!("{:+.1}pp", r.wattdog.c3_pct - r.stock.c3_pct),
             pct_delta(r.stock.p99_lat_us, r.wattdog.p99_lat_us),
         );
     }
+    let k = &report.kernel;
+    println!(
+        "\nKernel NN Summary: inferences={}  dispatches={}  avg_perf={:.0}/1024  avg_slice={:.2}ms  pack={:.1}%  guard_trips={}  kicks={}",
+        k.nn_inferences,
+        k.dispatches,
+        k.avg_perf,
+        k.avg_slice_ms,
+        k.pack_ratio_pct,
+        k.guard_trips,
+        k.preempt_kicks
+    );
 }
 
-fn print_markdown(rows: &[BenchComparison]) {
-    println!("| Workload | Stock W | Wattdog W | Energy Δ | Wall Time Δ | Deep-C Δ | p99 Latency |");
-    println!("|---|---:|---:|---:|---:|---:|---:|");
-    for r in rows {
+fn print_markdown(report: &BenchReport) {
+    println!("| Workload | Stock W | Wattdog W | Energy Δ | Wall Time Δ | EDP Δ | Deep-C Δ | p99 Latency |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+    for r in &report.comparisons {
         println!(
-            "| `{}` | {:.2} W | {:.2} W | {} | {} | {:+.1} pp | {:.0} → {:.0} µs |",
+            "| `{}` | {:.2} W | {:.2} W | {} | {} | {} | {:+.1} pp | {:.0} → {:.0} µs |",
             r.workload,
             r.stock.avg_watts,
             r.wattdog.avg_watts,
             pct_delta(r.stock.joules, r.wattdog.joules),
             pct_delta(r.stock.wall_secs, r.wattdog.wall_secs),
+            pct_delta(r.stock.edp, r.wattdog.edp),
             r.wattdog.c3_pct - r.stock.c3_pct,
             r.stock.p99_lat_us,
             r.wattdog.p99_lat_us,
