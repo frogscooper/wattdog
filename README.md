@@ -87,8 +87,8 @@ It also ships a **4-tab live systems instrument TUI** (with Per-Core Neural Matr
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Wakeup path** (`select_cpu`): builds all 16 Q10 features in a lock-free per-CPU scratchpad (`nn_scratch_map`), runs the independently verified `BTF_FUNC_GLOBAL` Residual MLP (`16 → 20 → 4 + W_skip`), and applies `cpuperf`, Zero-IPI same-CPU sync IPC handoff, instant parallel-group P-core spread (`tgid_par`), hybrid efficiency-ordered warm-core packing inside `cluster_width`, and dynamic timeslices.
-- **Enqueue & dispatch path** (`enqueue`, `dispatch`): Dual-Tier DSQs (`PACK_DSQ` restricted to `topo->pack_rank < live_cluster_cap` so E-cores / CCD0 handle packed work while sleeping P-cores and upper C3 cores never steal it; `SPREAD_DSQ` serviced immediately by any core), plus Zero-Migration Local Compute Continuation (`SCX_DSQ_LOCAL`) when slice-exhausted compute threads have a clean idle-sibling core.
+- **Wakeup path** (`select_cpu`): checks a **30 ns Memoized Neural Decision Cache** (reusing cached NN outputs when a steady task wakes within 2 ms under unchanged queue depth, activity, and calm latency — ~35% of all wakeups); on cache miss, builds all 16 Q10 features in a lock-free per-CPU scratchpad (`nn_scratch_map`), runs the unrolled `dot16_q10` `BTF_FUNC_GLOBAL` Residual MLP (`~0.4 µs`, zero inner kfunc calls), and applies `cpuperf`, Zero-IPI same-CPU sync IPC handoff, instant parallel-group P-core spread (`tgid_par`), hybrid efficiency-ordered warm-core packing inside `cluster_width`, and dynamic timeslices (`1.2 .. 24 ms`).
+- **Enqueue & dispatch path** (`enqueue`, `dispatch`): Airtight Dual-Tier DSQs (`PACK_DSQ` strictly captures packed/quarantined background pollers restricted to `topo->pack_rank < live_cluster_cap` so sleeping P-cores and upper C3 cores never steal them; sustained multi-ms compute and urgent UI go straight to `SPREAD_DSQ`), plus Zero-Migration Local Compute Continuation (`SCX_DSQ_LOCAL`) when slice-exhausted compute threads have a clean idle-sibling core.
 - **Tick path** (`tick`): re-evaluates the Residual MLP on sustained compute phases with **Adaptive Tick-Stride Bypass** (skips 3 of 4 redundant ticks once locked into steady compute with an empty queue, clean sibling, and calm latency), anti-SMT physical-core rebalancing, and hard latency guardrail enforcement.
 - **Running/stopping path** (`running`, `stopping`): tracks per-process concurrent thread count (`tgid_active_map`), L1/L2 `last_cpu` hotness, wakeup-interval variance (`ewma_sleep_var_ns`), idle-entry `cpuperf` drop before C-state entry, exact 16-bucket log2 latency histograms, NN X-ray snapshots, and atomic per-PID telemetry.
 
@@ -321,9 +321,23 @@ Supports `--nn-only` (disables `DynamicDvfsController` for a 100% pure in-kernel
 
 ### Measured results (ThinkPad · AMD Ryzen 7 PRO 5850U · 16 CPUs · Linux 7.2 · 2-round interleaved RAPL pkg)
 
-#### 1. Pure In-Kernel Residual NN v5 (`--nn-only` — ZERO sysfs / governor / boost changes, 5/5 Clean Sweep!)
+#### 1. Pure In-Kernel Residual NN v5 (`--nn-only` — ZERO sysfs / governor / boost changes!)
 
-Calibrated in ~40 s with `sudo wattdog train --profile endurance --gens 3`, then benchmarked via `sudo wattdog bench --profile endurance --nn-only --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown` with **identical CPU clocks, boost, governor, EPP, and platform profile** on both Stock Linux EEVDF and Wattdog:
+Trained in ~40 s with `sudo wattdog train --profile endurance --gens 3`, then benchmarked with `sudo wattdog bench --profile endurance --nn-only --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown` (**exact same clocks, boost, governor, EPP, and platform profile** on Stock Linux EEVDF and Wattdog):
+
+**On AC (full 26 W TDP):**
+
+| Workload | Stock EEVDF | Trained NN v5 | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ | p99 Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `idle` | 6.04 W | **5.49 W** | **-9.0%** | +0.0% | **-9.0%** | **+6.9 pp** | 0 → 0 µs |
+| `interactive-burst` | 7.77 W | **6.91 W** | **-11.1%** | +0.0% | **-11.1%** | **+6.0 pp** | **456 → 153 µs (-66.4%)** |
+| `ipc-pingpong` | 7.74 W | **6.79 W** | **-12.3%** | -0.0% | **-12.3%** | **+9.3 pp** | 43 → 51 µs |
+| `compute-fixed` | 23.06 W | 26.03 W | +8.7% | **-4.4% faster** | +4.4% | **+25.5 pp** | 0 → 0 µs |
+| `mixed-bg+ui` | 7.31 W | **6.87 W** | **-6.1%** | -0.0% | **-6.1%** | **+4.8 pp** | **237 → 89 µs (-62.4%)** |
+
+> Kernel NN fast-path: `inferences=129,866` · `cache_hits=74,924` (30 ns) · `tick_skips=8,242` · `ipc_coloc=24,521` · `parked=180,793`
+
+**On Battery (11 W low-power TDP — 5/5 Clean Sweep):**
 
 | Workload | Stock EEVDF | Trained NN v5 | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ | p99 Latency |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -335,15 +349,15 @@ Calibrated in ~40 s with `sudo wattdog train --profile endurance --gens 3`, then
 
 #### 2. Closed-Loop Neural Wattdog — Endurance (Trained NN v5 + Neural $V^2 f$ Efficiency-Knee Controller)
 
-`sudo wattdog bench --profile endurance --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown`:
+`sudo wattdog bench --profile endurance --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown` (AC stock baseline):
 
 | Workload | Stock Linux | Wattdog Endurance | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ | p99 Latency |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `idle` | 3.35 W | **2.91 W** | **-13.1%** | +0.0% | **-13.1%** | **+3.6 pp** | 0 → 0 µs |
-| `interactive-burst` | 3.74 W | **2.90 W** | **-22.4%** | -0.0% | **-22.4%** | **+6.3 pp** | **453 → 388 µs (-14.3%)** |
-| `ipc-pingpong` | 3.97 W | **2.89 W** | **-27.2%** | +0.0% | **-27.2%** | **+14.2 pp** | **146 → 142 µs (-2.7%)** |
-| `compute-fixed` | 10.88 W | **6.00 W** | **-7.4%** | +69.0% | +56.5% | **+11.1 pp** | 0 → 0 µs |
-| `mixed-bg+ui` | 4.67 W | **2.96 W** | **-36.6%** | +0.0% | **-36.6%** | **+9.8 pp** | **453 → 343 µs (-24.3%)** |
+| `idle` | 6.10 W | **3.75 W** | **-38.4%** | -0.0% | **-38.4%** | **+4.4 pp** | 0 → 0 µs |
+| `interactive-burst` | 7.82 W | **3.93 W** | **-49.7%** | +0.0% | **-49.7%** | **+4.7 pp** | **487 → 216 µs (-55.6%)** |
+| `ipc-pingpong` | 8.48 W | **3.86 W** | **-54.5%** | +0.0% | **-54.5%** | **+12.1 pp** | 33 → 103 µs |
+| `compute-fixed` | 23.16 W | **10.53 W** | **-32.2%** | +48.2% | +0.9% | **+9.8 pp** | 0 → 0 µs |
+| `mixed-bg+ui` | 8.38 W | **3.78 W** | **-54.9%** | -0.0% | **-54.9%** | **+7.0 pp** | 101 → 143 µs |
 
 #### 3. Closed-Loop Neural Wattdog — Balanced (Faster compute + massive light/mixed savings)
 

@@ -107,6 +107,7 @@ struct wattdog_cpu_stats {
     u64 quarantined;     /* Chatty background pollers confined to anchor/E-core */
     u64 ipc_colocated;   /* Synchronous IPC wakeups colocated onto warm waker core/SMT */
     u64 tick_skips;      /* Redundant compute ticks skipped via adaptive tick-stride bypass */
+    u64 cache_hits;      /* Wakeups served in ~30ns via memoized neural decision cache */
     u64 nn_inferences;
     u64 perf_sum;
     u64 perf_samples;

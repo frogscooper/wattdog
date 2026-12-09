@@ -152,16 +152,16 @@ impl PowerProfile {
                 704,
                 (user_lat_budget_us as f64 * 1.5) as u64,
                 2000,
-                20_000,
+                24_000,
             ),
             Self::Eco => (
                 96,
                 864,
                 (user_lat_budget_us as f64 * 1.3) as u64,
                 1800,
-                18_000,
+                22_000,
             ),
-            Self::Auto | Self::Balanced => (112, 1024, user_lat_budget_us, 1200, 18_000),
+            Self::Auto | Self::Balanced => (112, 1024, user_lat_budget_us, 1200, 22_000),
             Self::Performance => (384, 1024, (user_lat_budget_us / 2).max(500), 1000, 8000),
         }
     }

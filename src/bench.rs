@@ -51,6 +51,7 @@ pub struct KernelBenchSummary {
     pub pack_ratio_pct: f64,
     pub ipc_colocated: u64,
     pub tick_skips: u64,
+    pub cache_hits: u64,
     pub parked_saves: u64,
     pub quarantined: u64,
     pub guard_trips: u64,
@@ -280,6 +281,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 acc_dispatches: 0,
                 acc_ipc: 0,
                 acc_tick_skips: 0,
+                acc_cache_hits: 0,
                 acc_parked: 0,
                 acc_quar: 0,
                 acc_guard: 0,
@@ -303,6 +305,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             ksummary.dispatches += live_ctx.acc_dispatches;
             ksummary.ipc_colocated += live_ctx.acc_ipc;
             ksummary.tick_skips += live_ctx.acc_tick_skips;
+            ksummary.cache_hits += live_ctx.acc_cache_hits;
             ksummary.parked_saves += live_ctx.acc_parked;
             ksummary.quarantined += live_ctx.acc_quar;
             ksummary.guard_trips += live_ctx.acc_guard;
@@ -421,6 +424,7 @@ struct LiveBenchCtx<'a, 'obj> {
     acc_dispatches: u64,
     acc_ipc: u64,
     acc_tick_skips: u64,
+    acc_cache_hits: u64,
     acc_parked: u64,
     acc_quar: u64,
     acc_guard: u64,
@@ -443,6 +447,7 @@ impl<'a, 'obj> LiveBenchCtx<'a, 'obj> {
         self.acc_dispatches += ks.dispatches;
         self.acc_ipc += ks.ipc_colocated;
         self.acc_tick_skips += ks.tick_skips;
+        self.acc_cache_hits += ks.cache_hits;
         self.acc_parked += ks.parked_saves;
         self.acc_quar += ks.quarantined;
         self.acc_guard += ks.lat_guard_trips;
@@ -757,15 +762,16 @@ fn print_table(report: &BenchReport) {
     }
     let k = &report.kernel;
     println!(
-        "\nKernel NN Summary: inferences={}  dispatches={}  avg_perf={:.0}/1024  avg_slice={:.2}ms  avg_cluster={:.1}CPUs  pack={:.1}%  ipc_coloc={}  tick_skips={}  parked={}  quar={}  guard={}",
+        "\nKernel NN Summary: inferences={}  cache_hits={}  tick_skips={}  dispatches={}  avg_perf={:.0}/1024  avg_slice={:.2}ms  avg_cluster={:.1}CPUs  pack={:.1}%  ipc_coloc={}  parked={}  quar={}  guard={}",
         k.nn_inferences,
+        k.cache_hits,
+        k.tick_skips,
         k.dispatches,
         k.avg_perf,
         k.avg_slice_ms,
         k.avg_cluster_cap,
         k.pack_ratio_pct,
         k.ipc_colocated,
-        k.tick_skips,
         k.parked_saves,
         k.quarantined,
         k.guard_trips,
@@ -859,7 +865,11 @@ pub fn run_silicon_trainer(
             let wt0 = Instant::now();
             // Run representative silicon probe for this exact regime
             let user_p99 = match r_idx {
-                0 => run_ipc_pingpong(eval_dur),
+                0 => {
+                    // Composite Idle + Sync IPC probe so Regime 0 optimizes BOTH deep-C3 idle AND fast IPC!
+                    thread::sleep(Duration::from_millis(350));
+                    run_ipc_pingpong(Duration::from_millis(450))
+                }
                 1 => {
                     let stop = Arc::new(AtomicBool::new(false));
                     let mut bg = Vec::new();
@@ -970,4 +980,16 @@ fn print_markdown(report: &BenchReport) {
             r.wattdog.p99_lat_us,
         );
     }
+    let k = &report.kernel;
+    println!(
+        "\n> Kernel NN: `inferences={}` · `cache_hits={}` · `tick_skips={}` · `ipc_coloc={}` · `parked={}` · `quar={}` · `guard={}` · `avg_cluster={:.1} CPUs`",
+        k.nn_inferences,
+        k.cache_hits,
+        k.tick_skips,
+        k.ipc_colocated,
+        k.parked_saves,
+        k.quarantined,
+        k.guard_trips,
+        k.avg_cluster_cap,
+    );
 }

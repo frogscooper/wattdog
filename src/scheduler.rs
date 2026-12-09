@@ -60,6 +60,7 @@ pub struct KernelStatsDelta {
     pub quarantined: u64,
     pub ipc_colocated: u64,
     pub tick_skips: u64,
+    pub cache_hits: u64,
     pub nn_inferences: u64,
     pub avg_perf: f64,
     pub avg_slice_ms: f64,
@@ -140,6 +141,7 @@ struct AggregatedCpuStats {
     quarantined: u64,
     ipc_colocated: u64,
     tick_skips: u64,
+    cache_hits: u64,
     nn_inferences: u64,
     perf_sum: u64,
     perf_samples: u64,
@@ -418,6 +420,7 @@ impl<'obj> WattdogScheduler<'obj> {
         let quarantined = cur.quarantined.saturating_sub(prev.quarantined);
         let ipc_colocated = cur.ipc_colocated.saturating_sub(prev.ipc_colocated);
         let tick_skips = cur.tick_skips.saturating_sub(prev.tick_skips);
+        let cache_hits = cur.cache_hits.saturating_sub(prev.cache_hits);
         let nn_inferences = cur.nn_inferences.saturating_sub(prev.nn_inferences);
         let perf_sum = cur.perf_sum.saturating_sub(prev.perf_sum);
         let perf_samples = cur.perf_samples.saturating_sub(prev.perf_samples);
@@ -494,6 +497,7 @@ impl<'obj> WattdogScheduler<'obj> {
             quarantined,
             ipc_colocated,
             tick_skips,
+            cache_hits,
             nn_inferences,
             avg_perf,
             avg_slice_ms,
@@ -616,6 +620,7 @@ impl<'obj> WattdogScheduler<'obj> {
                 agg.quarantined += st.quarantined;
                 agg.ipc_colocated += st.ipc_colocated;
                 agg.tick_skips += st.tick_skips;
+                agg.cache_hits += st.cache_hits;
                 agg.nn_inferences += st.nn_inferences;
                 agg.perf_sum += st.perf_sum;
                 agg.perf_samples += st.perf_samples;

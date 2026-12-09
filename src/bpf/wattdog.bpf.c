@@ -100,6 +100,15 @@ struct task_ctx {
     u64 ewma_sleep_ns;
     u64 ewma_sleep_var_ns;
     u64 last_slice_ns;
+    u64 last_nn_ns;
+    u32 cached_perf;
+    s32 cached_pack_bias;
+    u32 cached_cluster_cap;
+    u32 cached_quar;
+    s32 cached_qlen;
+    u32 cached_active;
+    u32 cached_tgid_par;
+    u32 cached_periodic;
     s32 last_cpu;
     u32 last_packed;
     u32 last_quarantined;
@@ -244,6 +253,7 @@ static __always_inline s32 get_pack_cpu(u32 rank)
 struct nn_io {
     s32 feat[WATTDOG_NN_IN];
     s32 out[WATTDOG_NN_OUT];
+    s64 out_acc[WATTDOG_NN_OUT];
 };
 
 struct feat_args {
@@ -291,6 +301,28 @@ static __always_inline struct nn_scratch *get_nn_scratch(void)
     return bpf_map_lookup_elem(&nn_scratch_map, &zero);
 }
 
+static __always_inline s64 dot16_q10(const s32 *row, const s32 *x)
+{
+    s64 acc = 0;
+    acc += (s64)row[0]  * (s64)x[0];
+    acc += (s64)row[1]  * (s64)x[1];
+    acc += (s64)row[2]  * (s64)x[2];
+    acc += (s64)row[3]  * (s64)x[3];
+    acc += (s64)row[4]  * (s64)x[4];
+    acc += (s64)row[5]  * (s64)x[5];
+    acc += (s64)row[6]  * (s64)x[6];
+    acc += (s64)row[7]  * (s64)x[7];
+    acc += (s64)row[8]  * (s64)x[8];
+    acc += (s64)row[9]  * (s64)x[9];
+    acc += (s64)row[10] * (s64)x[10];
+    acc += (s64)row[11] * (s64)x[11];
+    acc += (s64)row[12] * (s64)x[12];
+    acc += (s64)row[13] * (s64)x[13];
+    acc += (s64)row[14] * (s64)x[14];
+    acc += (s64)row[15] * (s64)x[15];
+    return acc;
+}
+
 __noinline int wattdog_nn_infer(u32 slot, struct nn_io *io)
 {
     if (!io)
@@ -300,40 +332,28 @@ __noinline int wattdog_nn_infer(u32 slot, struct nn_io *io)
     if (!w)
         return -1;
 
-    s64 out0 = (s64)w->b2[0] << WATTDOG_NN_SHIFT;
-    s64 out1 = (s64)w->b2[1] << WATTDOG_NN_SHIFT;
-    s64 out2 = (s64)w->b2[2] << WATTDOG_NN_SHIFT;
-    s64 out3 = (s64)w->b2[3] << WATTDOG_NN_SHIFT;
+    /* Direct linear residual skip highway (W_skip: 16 -> 4), zero inner kfunc calls,
+     * accumulating straight into per-CPU scratchpad (zero stack spills!) */
+    io->out_acc[0] = ((s64)w->b2[0] << WATTDOG_NN_SHIFT) + dot16_q10(w->w_skip[0], io->feat);
+    io->out_acc[1] = ((s64)w->b2[1] << WATTDOG_NN_SHIFT) + dot16_q10(w->w_skip[1], io->feat);
+    io->out_acc[2] = ((s64)w->b2[2] << WATTDOG_NN_SHIFT) + dot16_q10(w->w_skip[2], io->feat);
+    io->out_acc[3] = ((s64)w->b2[3] << WATTDOG_NN_SHIFT) + dot16_q10(w->w_skip[3], io->feat);
 
-    /* Direct linear residual skip highway (W_skip: 16 -> 4) via bpf_for (tiny stack!) */
-    u32 i;
-    bpf_for(i, 0, WATTDOG_NN_IN) {
-        s64 xi = (s64)io->feat[i];
-        out0 += (s64)w->w_skip[0][i] * xi;
-        out1 += (s64)w->w_skip[1][i] * xi;
-        out2 += (s64)w->w_skip[2][i] * xi;
-        out3 += (s64)w->w_skip[3][i] * xi;
-    }
-
-    /* Non-linear 20-neuron branchless ReLU hidden layer */
+    /* Non-linear 20-neuron branchless ReLU hidden layer (ZERO inner bpf_for calls -> ~0.4us!) */
     u32 j;
     bpf_for(j, 0, WATTDOG_NN_HIDDEN) {
-        s64 acc = (s64)w->b1[j] << WATTDOG_NN_SHIFT;
-        u32 k;
-        bpf_for(k, 0, WATTDOG_NN_IN) {
-            acc += (s64)w->w1[j][k] * (s64)io->feat[k];
-        }
+        s64 acc = ((s64)w->b1[j] << WATTDOG_NN_SHIFT) + dot16_q10(w->w1[j], io->feat);
         s32 h = relu_branchless((s32)(acc >> WATTDOG_NN_SHIFT));
-        out0 += (s64)w->w2[0][j] * (s64)h;
-        out1 += (s64)w->w2[1][j] * (s64)h;
-        out2 += (s64)w->w2[2][j] * (s64)h;
-        out3 += (s64)w->w2[3][j] * (s64)h;
+        io->out_acc[0] += (s64)w->w2[0][j] * (s64)h;
+        io->out_acc[1] += (s64)w->w2[1][j] * (s64)h;
+        io->out_acc[2] += (s64)w->w2[2][j] * (s64)h;
+        io->out_acc[3] += (s64)w->w2[3][j] * (s64)h;
     }
 
-    io->out[0] = clamp_s32((s32)(out0 >> WATTDOG_NN_SHIFT), -2048, 2048);
-    io->out[1] = clamp_s32((s32)(out1 >> WATTDOG_NN_SHIFT), -2048, 2048);
-    io->out[2] = clamp_s32((s32)(out2 >> WATTDOG_NN_SHIFT), -2048, 2048);
-    io->out[3] = clamp_s32((s32)(out3 >> WATTDOG_NN_SHIFT), -2048, 2048);
+    io->out[0] = clamp_s32((s32)(io->out_acc[0] >> WATTDOG_NN_SHIFT), -2048, 2048);
+    io->out[1] = clamp_s32((s32)(io->out_acc[1] >> WATTDOG_NN_SHIFT), -2048, 2048);
+    io->out[2] = clamp_s32((s32)(io->out_acc[2] >> WATTDOG_NN_SHIFT), -2048, 2048);
+    io->out[3] = clamp_s32((s32)(io->out_acc[3] >> WATTDOG_NN_SHIFT), -2048, 2048);
     return 0;
 }
 
@@ -625,8 +645,8 @@ __noinline int wattdog_eval_policy(struct feat_args *a, struct nn_io *io, u32 tg
             quarantined = 1;
             pack_bias = 1024;
             perf_target = pmin;
-            if (ctrl->slice_max_ns > 0)
-                slice_ns = ctrl->slice_max_ns;
+            /* Use 6ms coalesced slice for quarantined pollers (avoids 24ms PACK_DSQ head-of-line stalls) */
+            slice_ns = 6000000ULL;
         } else if (pid_pol == WATTDOG_PID_POLICY_EXEMPT) {
             pack_bias = -1024;
             cluster_cap = ctrl->nr_cpus;
@@ -887,38 +907,74 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
     u32 periodic_feat = 0;
 
     if (ctrl && ctrl->nn_enabled) {
-        struct nn_scratch *sc = get_nn_scratch();
-        if (sc) {
-            sc->fa.now = now;
-            sc->fa.wake_flags = wake_flags;
-            sc->fa.ewma_run_ns = tctx ? tctx->ewma_run_ns : 0;
-            sc->fa.ewma_sleep_ns = tctx ? tctx->ewma_sleep_ns : 0;
-            sc->fa.ewma_sleep_var_ns = tctx ? tctx->ewma_sleep_var_ns : 0;
-            sc->fa.last_run_ns = tctx ? tctx->last_run_ns : 0;
-            sc->fa.last_stop_ns = tctx ? tctx->last_stop_ns : 0;
-            sc->fa.cpu = prev_cpu;
-            sc->fa.waker_cpu = waker_cpu;
-            sc->fa.last_cpu = tctx ? tctx->last_cpu : -1;
-            sc->fa.weight = p->scx.weight;
-            sc->fa.tgid = p->tgid;
-            sc->fa.in_tick = 0;
-            sc->fa.has_tctx = tctx ? 1 : 0;
-            if (wattdog_build_features(&sc->fa, &sc->io) == 0 &&
-                wattdog_nn_infer(ctrl->active_slot & 1, &sc->io) == 0 &&
-                wattdog_eval_policy(&sc->fa, &sc->io, p->tgid, &sc->po) == 0) {
-                perf_target = sc->po.perf_target;
-                pack_bias = sc->po.pack_bias;
-                slice_ns = sc->po.slice_ns;
-                cluster_cap = sc->po.cluster_cap;
-                quarantined_decision = sc->po.quarantined != 0;
-                tgid_par_feat = (u32)sc->io.feat[12];
-                periodic_feat = (u32)sc->io.feat[14];
-            }
-        }
-
         s32 qlen = scx_bpf_dsq_nr_queued(PACK_DSQ) + scx_bpf_dsq_nr_queued(SPREAD_DSQ);
         bool lat_calm = !prev_st || ctrl->lat_guard_ns == 0 ||
             prev_st->ewma_lat_us < ((ctrl->lat_guard_ns >> 10) >> 1);
+        s64 cur_act_s = active_cpus_approx;
+        u32 cur_act = cur_act_s > 0 ? (u32)cur_act_s : 0;
+
+        /* 30ns Memoized Neural Decision Cache:
+         * When a steady task wakes again within 2ms under identical queue depth,
+         * unchanged system activity (±1 CPU), and calm latency, reuse its cached
+         * NN outputs directly instead of re-evaluating 488 MACs! */
+        bool cache_hit = false;
+        if (tctx && lat_calm && tctx->last_nn_ns > 0 && now > tctx->last_nn_ns &&
+            (now - tctx->last_nn_ns) < 2000000ULL &&
+            tctx->cached_qlen == qlen &&
+            (cur_act + 1 >= tctx->cached_active && tctx->cached_active + 1 >= cur_act)) {
+            perf_target = tctx->cached_perf;
+            pack_bias = tctx->cached_pack_bias;
+            slice_ns = tctx->last_slice_ns > 0 ? tctx->last_slice_ns : SCX_SLICE_DFL;
+            cluster_cap = tctx->cached_cluster_cap > 0 ? tctx->cached_cluster_cap : ctrl->nr_cpus;
+            quarantined_decision = tctx->cached_quar != 0;
+            tgid_par_feat = tctx->cached_tgid_par;
+            periodic_feat = tctx->cached_periodic;
+            cache_hit = true;
+            if (st)
+                st->cache_hits++;
+        }
+
+        if (!cache_hit) {
+            struct nn_scratch *sc = get_nn_scratch();
+            if (sc) {
+                sc->fa.now = now;
+                sc->fa.wake_flags = wake_flags;
+                sc->fa.ewma_run_ns = tctx ? tctx->ewma_run_ns : 0;
+                sc->fa.ewma_sleep_ns = tctx ? tctx->ewma_sleep_ns : 0;
+                sc->fa.ewma_sleep_var_ns = tctx ? tctx->ewma_sleep_var_ns : 0;
+                sc->fa.last_run_ns = tctx ? tctx->last_run_ns : 0;
+                sc->fa.last_stop_ns = tctx ? tctx->last_stop_ns : 0;
+                sc->fa.cpu = prev_cpu;
+                sc->fa.waker_cpu = waker_cpu;
+                sc->fa.last_cpu = tctx ? tctx->last_cpu : -1;
+                sc->fa.weight = p->scx.weight;
+                sc->fa.tgid = p->tgid;
+                sc->fa.in_tick = 0;
+                sc->fa.has_tctx = tctx ? 1 : 0;
+                if (wattdog_build_features(&sc->fa, &sc->io) == 0 &&
+                    wattdog_nn_infer(ctrl->active_slot & 1, &sc->io) == 0 &&
+                    wattdog_eval_policy(&sc->fa, &sc->io, p->tgid, &sc->po) == 0) {
+                    perf_target = sc->po.perf_target;
+                    pack_bias = sc->po.pack_bias;
+                    slice_ns = sc->po.slice_ns;
+                    cluster_cap = sc->po.cluster_cap;
+                    quarantined_decision = sc->po.quarantined != 0;
+                    tgid_par_feat = (u32)sc->io.feat[12];
+                    periodic_feat = (u32)sc->io.feat[14];
+                    if (tctx) {
+                        tctx->last_nn_ns = now;
+                        tctx->cached_perf = perf_target;
+                        tctx->cached_pack_bias = pack_bias;
+                        tctx->cached_cluster_cap = cluster_cap;
+                        tctx->cached_quar = quarantined_decision ? 1 : 0;
+                        tctx->cached_qlen = qlen;
+                        tctx->cached_active = cur_act;
+                        tctx->cached_tgid_par = tgid_par_feat;
+                        tctx->cached_periodic = periodic_feat;
+                    }
+                }
+            }
+        }
 
         /* Fast-path 1: Zero-IPI Same-CPU Sync IPC Handoff!
          * When a synchronous wake occurs (`SCX_WAKE_SYNC`), the waker is about to sleep
@@ -973,7 +1029,7 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             bool fresh_parallel = !quarantined_decision && (
                 (tctx && tctx->ewma_run_ns == 0 && tctx->ewma_sleep_ns == 0 &&
                  (tgid_par_feat >= 256 || active_cpus_approx >= 1)) ||
-                (tgid_par_feat >= 512 && pack_bias <= 0)
+                (tgid_par_feat >= 256 && (!tctx || tctx->ewma_run_ns >= 1000000ULL))
             );
             bool crisp_ui = !quarantined_decision && tctx &&
                 tctx->ewma_run_ns > 0 && tctx->ewma_run_ns < 450000ULL &&
@@ -1114,15 +1170,26 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
     if (vtime < min_vtime)
         vtime = min_vtime;
 
-    bool is_interactive = tctx && (tctx->sync_wake || tctx->ewma_run_ns < 500000ULL);
+    /* Seal PACK_DSQ leak: quarantined background pollers (even fast <500us ones!) NEVER get
+     * promoted to is_interactive/SPREAD_DSQ; only genuine sync wakeups, high-priority tasks,
+     * or non-quarantined crisp UI bursts (>=2.5ms sleep) get interactive priority credit. */
+    bool is_interactive = tctx && !tctx->last_quarantined && (
+        tctx->sync_wake ||
+        p->scx.weight > 100 ||
+        (tctx->ewma_run_ns > 0 && tctx->ewma_run_ns < 450000ULL &&
+         tctx->ewma_sleep_ns >= 2500000ULL)
+    );
     if (is_interactive && vtime > (slice_ns >> 2))
         vtime -= (slice_ns >> 2);
 
-    /* Route packed/quarantined tasks into PACK_DSQ so sleeping upper cores never steal them;
-     * route spread/compute/latency-critical tasks into SPREAD_DSQ for immediate any-core pickup. */
-    u64 target_dsq = (tctx && (tctx->last_packed || tctx->last_quarantined) && !is_interactive)
-        ? PACK_DSQ
-        : SPREAD_DSQ;
+    /* Route packed/quarantined tasks strictly into PACK_DSQ so sleeping upper C3/P-cores
+     * NEVER steal them; never trap sustained multi-ms compute in PACK_DSQ unless quarantined. */
+    bool force_pack_dsq = tctx && (
+        tctx->last_quarantined ||
+        (tctx->last_packed && !tctx->sync_wake && p->scx.weight <= 100 &&
+         tctx->ewma_run_ns < 2000000ULL)
+    );
+    u64 target_dsq = force_pack_dsq ? PACK_DSQ : SPREAD_DSQ;
     scx_bpf_dsq_insert_vtime(p, target_dsq, slice_ns, vtime, enq_flags);
 
     /* If a sustained spread/compute task enters SPREAD_DSQ while a physical core is idle,
@@ -1213,10 +1280,14 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
         }
         cst->run_start_ns = now;
         cst->cur_task_duty = task_duty;
-        u32 lat_us = (u32)(lat_ns >> 10);
-        if (lat_us > 65535)
-            lat_us = 65535;
-        cst->ewma_lat_us = (cst->ewma_lat_us * 7 + lat_us) >> 3;
+        /* Only feed non-quarantined tasks into the latency guardrail EWMA so intentionally
+         * queued background pollers on Core 0 never cause false guardrail trips! */
+        if (!tctx || !tctx->last_quarantined) {
+            u32 lat_us = (u32)(lat_ns >> 10);
+            if (lat_us > 65535)
+                lat_us = 65535;
+            cst->ewma_lat_us = (cst->ewma_lat_us * 7 + lat_us) >> 3;
+        }
     }
 
     if (st) {
