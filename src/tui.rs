@@ -640,6 +640,7 @@ pub fn run_tui(
                                         guard_trips: state.eval_guard_trips,
                                         c3_pct: avg_c3,
                                         active_util_frac: avg_c0 / 100.0,
+                                        edp_score: None,
                                     });
                                 let cur_gen = active.generation;
                                 let cur_best = active.best_loss;
@@ -1429,10 +1430,10 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
         );
     }
 
-    // Bottom: Live In-Kernel Neural Network X-Ray (10 Inputs -> 16 ReLU Hidden -> 3 Outputs)
+    // Bottom: Live In-Kernel Residual Neural Network X-Ray (16 Inputs -> 20 ReLU Hidden -> 4 Outputs + W_skip)
     let xray = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
         .split(rows[1]);
 
     // Use real live kernel features if attached, else synthesize live host telemetry features
@@ -1456,27 +1457,35 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
             512,
             0,
             0,
+            0,
+            256,
+            512,
+            1024,
         ]
     };
 
     let detail = s.active_weights.infer_detailed(feat);
 
-    let mut feat_lines = Vec::with_capacity(NN_IN);
-    for i in 0..NN_IN {
-        let pct = (feat[i] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
+    // 16 Q10 inputs rendered cleanly in 2 compact columns of 8
+    let mut feat_lines = Vec::with_capacity(8);
+    for row_idx in 0..8 {
+        let a = row_idx;
+        let b = row_idx + 8;
+        let pa = (feat[a] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
+        let pb = (feat[b] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
         feat_lines.push(Line::from(vec![
-            Span::styled(
-                format!("{:<11}", FEATURE_NAMES[i]),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled(bar_str(pct, 14), Style::default().fg(Color::Yellow)),
-            Span::raw(format!(" {:4}/1024", feat[i])),
+            Span::styled(format!("{:<10}", FEATURE_NAMES[a]), Style::default().fg(Color::Cyan)),
+            Span::styled(bar_str(pa, 6), Style::default().fg(Color::Yellow)),
+            Span::raw(format!(" {:4} │ ", feat[a])),
+            Span::styled(format!("{:<10}", FEATURE_NAMES[b]), Style::default().fg(Color::Cyan)),
+            Span::styled(bar_str(pb, 6), Style::default().fg(Color::Yellow)),
+            Span::raw(format!(" {:4}", feat[b])),
         ]));
     }
     let feat_title = if s.nn_attached {
-        " Live Kernel NN Inputs (12 Q10) "
+        " Live Kernel NN Inputs (16 Q10 + W_skip) "
     } else {
-        " Synthesized Host NN Inputs (12 Q10) "
+        " Synthesized Host NN Inputs (16 Q10 + W_skip) "
     };
     f.render_widget(
         Paragraph::new(feat_lines).block(Block::default().title(feat_title).borders(Borders::ALL)),

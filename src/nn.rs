@@ -1,6 +1,6 @@
-//! Fixed-point Q10 neural network (`12 -> 20 branchless ReLU -> 4`, 344 parameters)
+//! Fixed-point Q10 Residual MLP (`16 -> 20 branchless ReLU -> 4 + W_skip 16->4`, 488 parameters)
 //! matching `src/bpf/wattdog.bpf.c`, 3-regime workload-normalized power modeling,
-//! and Two-Stage Fast-Converging Antithetic Separable CMA-ES.
+//! and Two-Stage Fast-Converging EDP-Aware Antithetic Separable CMA-ES.
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
@@ -8,15 +8,16 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-pub const NN_IN: usize = 12;
+pub const NN_IN: usize = 16;
 pub const NN_HIDDEN: usize = 20;
 pub const NN_OUT: usize = 4;
 pub const NN_SCALE: f32 = 1024.0;
 pub const NN_SHIFT: i32 = 10;
-pub const NN_PARAM_COUNT: usize = NN_HIDDEN * NN_IN + NN_HIDDEN + NN_OUT * NN_HIDDEN + NN_OUT; // 344
-const OUTPUT_HEAD_OFFSET: usize = NN_HIDDEN * NN_IN + NN_HIDDEN; // 260
+pub const NN_PARAM_COUNT: usize =
+    NN_HIDDEN * NN_IN + NN_HIDDEN + NN_OUT * NN_HIDDEN + NN_OUT + NN_OUT * NN_IN; // 488
+const OUTPUT_HEAD_OFFSET: usize = NN_HIDDEN * NN_IN + NN_HIDDEN; // 340
 
-pub const PROFILE_VERSION: u32 = 4;
+pub const PROFILE_VERSION: u32 = 5;
 
 pub const FEATURE_NAMES: [&str; NN_IN] = [
     "cpu_util",
@@ -31,6 +32,10 @@ pub const FEATURE_NAMES: [&str; NN_IN] = [
     "task_prio",
     "waker_aff",
     "burst_stab",
+    "tgid_par",
+    "cache_hot",
+    "periodic",
+    "core_cap",
 ];
 
 pub const HIDDEN_NAMES: [&str; NN_HIDDEN] = [
@@ -50,10 +55,10 @@ pub const HIDDEN_NAMES: [&str; NN_HIDDEN] = [
     "Sustained",
     "MicroBurst",
     "Contention",
-    "CrossA",
-    "CrossB",
-    "CrossC",
-    "CrossD",
+    "ParGroup",
+    "CachePin",
+    "Periodic",
+    "HybridEco",
 ];
 
 #[allow(dead_code)]
@@ -209,6 +214,7 @@ pub struct NnWeights {
     pub b1: [f32; NN_HIDDEN],
     pub w2: [[f32; NN_HIDDEN]; NN_OUT],
     pub b2: [f32; NN_OUT],
+    pub w_skip: [[f32; NN_IN]; NN_OUT],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,7 +236,7 @@ fn default_version() -> u32 {
 }
 
 fn default_arch() -> String {
-    format!("{NN_IN}->{NN_HIDDEN}->{NN_OUT}")
+    format!("{NN_IN}->{NN_HIDDEN}->{NN_OUT}+skip")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -255,6 +261,7 @@ impl NnWeights {
         let mut b1 = [0.0f32; NN_HIDDEN];
         let mut w2 = [[0.0f32; NN_HIDDEN]; NN_OUT];
         let mut b2 = [0.0f32; NN_OUT];
+        let mut w_skip = [[0.0f32; NN_IN]; NN_OUT];
 
         // 0: HighUtil — High CPU utilization -> boost perf, widen cluster, spread
         w1[0][0] = 1.00;
@@ -410,41 +417,68 @@ impl NnWeights {
         w2[2][15] = -0.55;
         w2[3][15] = 0.95;
 
-        // 16..19: Diverse cross-feature units for online CMA-ES specialization
-        w1[16][0] = 0.35;
-        w1[16][3] = -0.35;
-        w1[16][8] = 0.25;
-        b1[16] = 0.05;
-        w2[0][16] = -0.15;
-        w2[1][16] = 0.20;
-        w2[2][16] = -0.10;
-        w2[3][16] = -0.15;
+        // 16: ParGroup — Multi-thread parallel process launch (tgid_par) -> instant spread + wide cluster + compute slice!
+        w1[16][12] = 1.35;
+        w1[16][7] = -0.35;
+        b1[16] = -0.15;
+        w2[0][16] = 0.55;
+        w2[1][16] = -1.10;
+        w2[2][16] = 0.70;
+        w2[3][16] = 1.25;
 
-        w1[17][4] = 0.80;
-        w1[17][1] = 0.40;
-        b1[17] = -0.15;
-        w2[0][17] = 0.45;
-        w2[1][17] = -0.45;
-        w2[2][17] = -0.35;
-        w2[3][17] = 0.40;
+        // 17: CachePin — Hot L1/L2 cache on prev_cpu under calm queue -> keep local & avoid cold migration!
+        w1[17][13] = 1.00;
+        w1[17][1] = -0.75;
+        w1[17][12] = -0.55;
+        b1[17] = -0.10;
+        w2[0][17] = -0.15;
+        w2[1][17] = 0.65;
+        w2[2][17] = -0.10;
+        w2[3][17] = -0.45;
 
-        w1[18][6] = 0.50;
-        w1[18][10] = 0.35;
-        w1[18][8] = 0.30;
-        b1[18] = 0.05;
-        w2[0][18] = -0.15;
-        w2[1][18] = 0.35;
-        w2[2][18] = 0.10;
-        w2[3][18] = -0.25;
+        // 18: Periodic — Clockwork periodic timer (60/144/240Hz UI/audio/poller) -> coalesce onto warm anchor core!
+        w1[18][14] = 1.05;
+        w1[18][11] = -0.70;
+        w1[18][1] = -0.60;
+        b1[18] = -0.15;
+        w2[0][18] = -0.25;
+        w2[1][18] = 0.85;
+        w2[2][18] = -0.15;
+        w2[3][18] = -0.70;
 
-        w1[19][11] = 0.55;
-        w1[19][5] = 0.35;
-        w1[19][8] = -0.35;
-        b1[19] = -0.10;
-        w2[0][19] = 0.20;
-        w2[1][19] = -0.25;
-        w2[2][19] = 0.30;
-        w2[3][19] = 0.35;
+        // 19: HybridEco — Low-capacity E-core / LITTLE core under calm load -> pack tight & keep P-cores asleep!
+        w1[19][15] = -1.10;
+        w1[19][1] = -0.60;
+        w1[19][12] = -0.60;
+        b1[19] = 0.90;
+        w2[0][19] = -0.40;
+        w2[1][19] = 0.85;
+        w2[2][19] = 0.25;
+        w2[3][19] = -0.80;
+
+        // Direct linear residual skip highway (W_skip: 16 -> 4) for crisp physical baseline laws
+        // out[0]: perf_delta
+        w_skip[0][0] = 0.20;  // +cpu_util
+        w_skip[0][1] = 0.30;  // +runq_depth
+        w_skip[0][4] = 0.25;  // +recent_lat
+        w_skip[0][8] = -0.18; // -pwr_press
+        w_skip[0][12] = 0.25; // +tgid_par
+        // out[1]: pack_bias
+        w_skip[1][1] = -0.35;  // -runq_depth
+        w_skip[1][4] = -0.25;  // -recent_lat
+        w_skip[1][11] = -0.30; // -burst_stab
+        w_skip[1][12] = -0.45; // -tgid_par (parallel process -> spread immediately!)
+        w_skip[1][14] = 0.22;  // +periodic (coalesce periodic timers)
+        // out[2]: slice_delta
+        w_skip[2][1] = -0.20;  // -runq_depth
+        w_skip[2][7] = -0.22;  // -sync_wake
+        w_skip[2][11] = 0.35;  // +burst_stab
+        // out[3]: cluster_width
+        w_skip[3][1] = 0.35;   // +runq_depth
+        w_skip[3][5] = 0.25;   // +active_cpu
+        w_skip[3][8] = -0.18;  // -pwr_press
+        w_skip[3][11] = 0.35;  // +burst_stab
+        w_skip[3][12] = 0.50;  // +tgid_par (open full cluster on microsecond 1!)
 
         // Baseline bias toward tight deep-C3 efficiency when system is quiet
         b2[0] = -0.18;
@@ -452,7 +486,13 @@ impl NnWeights {
         b2[2] = -0.05;
         b2[3] = -0.25;
 
-        Self { w1, b1, w2, b2 }
+        Self {
+            w1,
+            b1,
+            w2,
+            b2,
+            w_skip,
+        }
     }
 
     pub fn to_vec(&self) -> Vec<f32> {
@@ -465,6 +505,9 @@ impl NnWeights {
             v.extend_from_slice(row);
         }
         v.extend_from_slice(&self.b2);
+        for row in &self.w_skip {
+            v.extend_from_slice(row);
+        }
         v
     }
 
@@ -495,7 +538,20 @@ impl NnWeights {
             *val = v[idx].clamp(-3.5, 3.5);
             idx += 1;
         }
-        Self { w1, b1, w2, b2 }
+        let mut w_skip = [[0.0f32; NN_IN]; NN_OUT];
+        for row in &mut w_skip {
+            for val in row.iter_mut() {
+                *val = v[idx].clamp(-3.5, 3.5);
+                idx += 1;
+            }
+        }
+        Self {
+            w1,
+            b1,
+            w2,
+            b2,
+            w_skip,
+        }
     }
 
     /// Quantize float weights to Q10 fixed-point i32 layout matching `struct wattdog_nn_weights`.
@@ -506,6 +562,7 @@ impl NnWeights {
             b1: [0; NN_HIDDEN],
             w2: [[0; NN_HIDDEN]; NN_OUT],
             b2: [0; NN_OUT],
+            w_skip: [[0; NN_IN]; NN_OUT],
         };
         for j in 0..NN_HIDDEN {
             for i in 0..NN_IN {
@@ -518,6 +575,9 @@ impl NnWeights {
                 out.w2[k][j] = q(self.w2[k][j]);
             }
             out.b2[k] = q(self.b2[k]);
+            for i in 0..NN_IN {
+                out.w_skip[k][i] = q(self.w_skip[k][i]);
+            }
         }
         out
     }
@@ -538,6 +598,9 @@ impl NnWeights {
         let mut out = [0i32; NN_OUT];
         for k in 0..NN_OUT {
             let mut acc: i64 = (raw.b2[k] as i64) << NN_SHIFT;
+            for i in 0..NN_IN {
+                acc += (raw.w_skip[k][i] as i64) * (feat[i] as i64);
+            }
             for j in 0..NN_HIDDEN {
                 acc += (raw.w2[k][j] as i64) * (hidden[j] as i64);
             }
@@ -551,6 +614,7 @@ impl NnWeights {
         self.infer_detailed(feat).out
     }
 
+    #[allow(dead_code)]
     pub fn save_profile(&self, path: &Path, generation: u32, best_loss: f64) -> Result<()> {
         self.save_profile_with_regimes(path, generation, best_loss, None)
     }
@@ -709,11 +773,15 @@ pub struct EvalMetrics {
     pub guard_trips: u64,
     pub c3_pct: f64,
     pub active_util_frac: f64,
+    /// Optional explicit Energy-Delay Product (`Joules * wall_secs`) for fixed-work compute
+    /// training so CMA-ES never cheats by throttling compute wall time!
+    pub edp_score: Option<f64>,
 }
 
-/// Two-Stage Fast-Converging Antithetic Separable CMA-ES over 344 parameters.
-/// Initializes output-head diagonal std higher (`1.6x`) than feature detectors (`0.4x`)
-/// so the NN adapts rapidly in seconds on real silicon while preserving prior feature clarity.
+/// Two-Stage Fast-Converging EDP-Aware Antithetic Separable CMA-ES over 488 parameters.
+/// - Stage 1 (gens 0..3): prioritizes the 148 output-head + residual skip weights (`1.65x` std
+///   vs `0.15x` input layer) for rapid 2–3 generation silicon adaptation.
+/// - Stage 2 (gens 3+): smoothly unlocks balanced full-network refinement across all 488 params.
 #[derive(Debug, Clone)]
 pub struct OnlineCmaEs {
     dim: usize,
@@ -761,11 +829,11 @@ impl OnlineCmaEs {
         let d = dim as f64;
         let chi_n = d.sqrt() * (1.0 - 1.0 / (4.0 * d) + 1.0 / (21.0 * d * d));
 
-        // Structured prior covariance: prioritize rapid adaptation of the 84 output-head
-        // weights (perf/pack/slice/cluster_width) while gently refining the 260 feature weights.
-        let mut diag_std = vec![0.45; dim];
+        // Stage 1 structured covariance: fast adaptation on the 148 output-head + residual skip
+        // weights (w2, b2, w_skip) while holding the 340 input-layer feature detectors steady.
+        let mut diag_std = vec![0.15; dim];
         for s in diag_std.iter_mut().skip(OUTPUT_HEAD_OFFSET) {
-            *s = 1.60;
+            *s = 1.65;
         }
 
         let mean: Vec<f64> = initial.to_vec().into_iter().map(|x| x as f64).collect();
@@ -805,6 +873,17 @@ impl OnlineCmaEs {
     }
 
     pub fn compute_loss(&self, m: EvalMetrics) -> (f64, f64) {
+        let excess =
+            ((m.p99_lat_us - self.lat_budget_us) / self.lat_budget_us.max(100.0)).max(0.0);
+        let lat_penalty = 25.0 * excess * excess + if excess > 0.0 { 4.0 * excess } else { 0.0 };
+        let guard_penalty = (m.guard_trips as f64) * 2.5;
+        let c3_bonus = 0.012 * m.c3_pct.clamp(0.0, 100.0);
+
+        if let Some(edp) = m.edp_score {
+            // Fixed-work compute mode: directly minimize Energy-Delay Product (Joules * wall_secs)
+            return (edp + lat_penalty + guard_penalty - c3_bonus, 0.0);
+        }
+
         let u = m.active_util_frac.clamp(0.0, 1.0);
         let (eff_watts, residual_w) = if let Some(pred) = self.power_model.predict(u) {
             let resid = m.avg_watts - pred;
@@ -813,11 +892,6 @@ impl OnlineCmaEs {
             (m.avg_watts, 0.0)
         };
 
-        let excess =
-            ((m.p99_lat_us - self.lat_budget_us) / self.lat_budget_us.max(100.0)).max(0.0);
-        let lat_penalty = 25.0 * excess * excess + if excess > 0.0 { 4.0 * excess } else { 0.0 };
-        let guard_penalty = (m.guard_trips as f64) * 2.5;
-        let c3_bonus = 0.010 * m.c3_pct.clamp(0.0, 100.0);
         (eff_watts + lat_penalty + guard_penalty - c3_bonus, residual_w)
     }
 
@@ -841,8 +915,9 @@ impl OnlineCmaEs {
             self.loss_history.remove(0);
         }
 
+        let guard_limit = if metrics.edp_score.is_some() { 32 } else { 4 };
         let safety_rejected =
-            metrics.p99_lat_us > self.lat_budget_us * 1.5 || metrics.guard_trips > 4;
+            metrics.p99_lat_us > self.lat_budget_us * 1.5 || metrics.guard_trips > guard_limit;
 
         if !safety_rejected {
             if self.candidate_idx == 0 && self.best_loss.is_finite() {
@@ -860,6 +935,12 @@ impl OnlineCmaEs {
         if self.candidate_idx >= self.lambda {
             self.update_distribution();
             self.generation += 1;
+            // Stage 2 unlock: after 3 rapid output+skip generations, allow full-network refinement
+            if self.generation == 3 {
+                for s in self.diag_std.iter_mut().take(OUTPUT_HEAD_OFFSET) {
+                    *s = s.max(0.55);
+                }
+            }
             self.candidate_idx = 0;
             self.candidate_losses.clear();
             self.sample_generation();
@@ -1058,47 +1139,58 @@ impl RegimeCmaBank {
 }
 
 /// Canonical synthetic workload scenarios for `wattdog inspect` and unit testing.
+/// Features: [util, runq, wake, duty, lat, active, smt, sync, pwr, prio, waker_aff, burst_stab, tgid_par, cache_hot, periodic, core_cap]
 pub fn canonical_scenarios() -> Vec<(&'static str, &'static str, [i32; NN_IN])> {
     vec![
         (
             "idle-daemon",
             "Quiet background daemon, low util, most cores asleep",
-            [64, 0, 256, 64, 16, 64, 0, 0, 256, 512, 0, 0],
+            [64, 0, 256, 64, 16, 64, 0, 0, 256, 512, 0, 0, 0, 256, 768, 1024],
         ),
         (
             "smt-pack-bg",
             "Chatty background task with SMT sibling already busy",
-            [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512, 0, 0],
+            [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512, 0, 0, 0, 768, 896, 1024],
+        ),
+        (
+            "hybrid-ecore-bg",
+            "Background worker on an efficiency E-core / LITTLE core",
+            [192, 0, 512, 256, 24, 128, 0, 0, 512, 256, 0, 128, 0, 512, 768, 512],
         ),
         (
             "ipc-pingpong",
             "Synchronous IPC/Wayland wake on warm waker core",
-            [192, 0, 640, 96, 16, 128, 1024, 1024, 384, 512, 1024, 0],
+            [192, 0, 640, 96, 16, 128, 1024, 1024, 384, 512, 1024, 0, 0, 1024, 896, 1024],
         ),
         (
             "nice19-batch",
             "Low-priority nice +19 indexer on battery",
-            [384, 64, 192, 640, 32, 256, 1024, 0, 768, 32, 0, 512],
+            [384, 64, 192, 640, 32, 256, 1024, 0, 768, 32, 0, 512, 0, 512, 0, 1024],
         ),
         (
             "interactive-ui",
             "Wayland/audio sync wakeup with elevated latency",
-            [320, 256, 512, 96, 512, 320, 0, 1024, 256, 768, 0, 0],
+            [320, 256, 512, 96, 512, 320, 0, 1024, 256, 768, 0, 0, 0, 256, 512, 1024],
+        ),
+        (
+            "parallel-spawn",
+            "Freshly spawned 8-thread compute launch (tgid_par=1024!)",
+            [256, 128, 128, 512, 32, 384, 0, 0, 512, 512, 0, 0, 1024, 0, 0, 1024],
         ),
         (
             "sustained-compute",
             "Heavy sustained multi-ms parallel compute burst",
-            [960, 512, 128, 960, 128, 896, 0, 0, 128, 512, 0, 1024],
+            [960, 512, 128, 960, 128, 896, 0, 0, 128, 512, 0, 1024, 1024, 1024, 0, 1024],
         ),
         (
             "overloaded-contention",
             "Saturated runqueue + latency-sensitive sync wake",
-            [960, 896, 384, 768, 700, 960, 0, 1024, 192, 640, 0, 768],
+            [960, 896, 384, 768, 700, 960, 0, 1024, 192, 640, 0, 768, 512, 256, 0, 1024],
         ),
         (
             "battery-thermal",
             "Moderate load on battery at high CPU temperature",
-            [384, 64, 320, 384, 48, 256, 1024, 0, 960, 512, 0, 128],
+            [384, 64, 320, 384, 48, 256, 1024, 0, 960, 512, 0, 128, 0, 512, 512, 1024],
         ),
     ]
 }
@@ -1111,16 +1203,19 @@ mod tests {
     fn prior_behaves_intelligently_across_regimes() {
         let nn = NnWeights::energy_aware_prior();
 
-        let light_bg = [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512, 0, 0];
+        let light_bg = [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512, 0, 0, 0, 768, 896, 1024];
         let out_light = nn.infer_fixed(light_bg);
 
-        let ipc_local = [192, 0, 640, 96, 16, 128, 1024, 1024, 384, 512, 1024, 0];
+        let ipc_local = [192, 0, 640, 96, 16, 128, 1024, 1024, 384, 512, 1024, 0, 0, 1024, 896, 1024];
         let out_ipc = nn.infer_fixed(ipc_local);
 
-        let heavy_ui = [960, 768, 256, 320, 640, 896, 0, 1024, 128, 768, 0, 256];
+        let heavy_ui = [960, 768, 256, 320, 640, 896, 0, 1024, 128, 768, 0, 256, 0, 256, 0, 1024];
         let out_ui = nn.infer_fixed(heavy_ui);
 
-        let compute = [960, 384, 64, 960, 32, 768, 0, 0, 128, 512, 0, 1024];
+        let par_spawn = [256, 128, 128, 512, 32, 384, 0, 0, 512, 512, 0, 0, 1024, 0, 0, 1024];
+        let out_par = nn.infer_fixed(par_spawn);
+
+        let compute = [960, 384, 64, 960, 32, 768, 0, 0, 128, 512, 0, 1024, 1024, 1024, 0, 1024];
         let out_comp = nn.infer_fixed(compute);
 
         assert!(
@@ -1136,10 +1231,11 @@ mod tests {
             out_ipc[1]
         );
         assert!(
-            out_ui[1] < 0 && out_comp[1] < 0,
-            "expected negative pack bias (spread) for heavy UI ({}) and compute ({})",
+            out_ui[1] < 0 && out_comp[1] < 0 && out_par[1] < 0,
+            "expected negative pack bias (spread) for heavy UI ({}), compute ({}), and parallel spawn ({})",
             out_ui[1],
-            out_comp[1]
+            out_comp[1],
+            out_par[1]
         );
         assert!(
             out_comp[2] > out_ui[2],
@@ -1148,9 +1244,10 @@ mod tests {
             out_ui[2]
         );
         assert!(
-            out_comp[3] > out_light[3],
-            "expected NN to dynamically expand cluster_width for compute ({}) vs light bg ({})",
+            out_comp[3] > out_light[3] && out_par[3] > out_light[3],
+            "expected NN to dynamically expand cluster_width for compute ({}) & parallel spawn ({}) vs light bg ({})",
             out_comp[3],
+            out_par[3],
             out_light[3]
         );
     }
@@ -1186,6 +1283,7 @@ mod tests {
                 guard_trips: 0,
                 c3_pct: (1.0 - u) * 85.0,
                 active_util_frac: u,
+                edp_score: None,
             };
             cma.report_and_next(m);
         }
@@ -1226,6 +1324,7 @@ mod tests {
             guard_trips: 0,
             c3_pct: 20.0,
             active_util_frac: 0.7,
+            edp_score: Some(28.0),
         });
         assert_eq!(bank.trainers[WorkloadRegime::IdleLight.index()].candidate_idx, 0);
         assert_eq!(bank.trainers[WorkloadRegime::ComputeHeavy.index()].candidate_idx, 1);

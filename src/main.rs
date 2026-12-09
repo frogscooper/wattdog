@@ -742,7 +742,7 @@ fn main() -> Result<()> {
             let nr_cpus = TelemetryReader::new().nr_cpus() as u32;
 
             println!(
-                "=== wattdog Q10 neural network inspector ({NN_IN} -> {NN_HIDDEN} ReLU -> {NN_OUT}, {NN_PARAM_COUNT} params × 3 regimes) ==="
+                "=== wattdog Q10 residual neural network inspector ({NN_IN} -> {NN_HIDDEN} ReLU -> {NN_OUT} + W_skip, {NN_PARAM_COUNT} params × 3 regimes) ==="
             );
             match meta {
                 Some((generation, loss)) => println!(
@@ -944,7 +944,7 @@ fn main() -> Result<()> {
                 profile,
                 guided_dvfs,
                 nn_only,
-                initial_weights: bank[0].clone(),
+                initial_bank: bank,
                 save_weights_path: save_path,
                 markdown,
                 json,
@@ -1227,6 +1227,7 @@ fn run_headless_scheduler(
                 guard_trips: ks.lat_guard_trips,
                 c3_pct: hw.deepest_cstate_pct,
                 active_util_frac: hw.c0_active_pct / 100.0,
+                edp_score: None,
             });
             let swap_target = if rejected {
                 &active.best_weights

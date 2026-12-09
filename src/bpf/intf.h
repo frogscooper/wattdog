@@ -12,7 +12,7 @@ typedef int64_t s64;
 #endif
 
 #define WATTDOG_MAX_CPUS    128
-#define WATTDOG_NN_IN       12
+#define WATTDOG_NN_IN       16
 #define WATTDOG_NN_HIDDEN   20
 #define WATTDOG_NN_OUT      4
 #define WATTDOG_NN_SCALE    1024
@@ -27,8 +27,8 @@ typedef int64_t s64;
 #define WATTDOG_PID_POLICY_EXEMPT     2
 
 /*
- * Quantized Q10 fixed-point MLP: 12 -> 20 (branchless ReLU) -> 4
- * Total parameters: 12*20 + 20 + 20*4 + 4 = 344 s32 weights.
+ * Quantized Q10 fixed-point Residual MLP: 16 -> 20 (branchless ReLU) -> 4 + W_skip(16->4)
+ * Total parameters: 16*20 + 20 + 20*4 + 4 + 4*16 = 488 s32 weights.
  * Value 1024 represents 1.0.
  *
  * Inputs (Q10 [0..1024]):
@@ -39,11 +39,15 @@ typedef int64_t s64;
  *   4: recent_lat      (recent wakeup-to-run latency EWMA, 0..4ms -> 0..1024)
  *   5: active_cpu      (fraction of system CPUs currently active)
  *   6: smt_sib         (1024 if SMT sibling is busy, else 0)
- *   7: sync_wake       (synchronous or short-interactive wakeup hint)
+ *   7: sync_wake       (genuine SCX_WAKE_SYNC or high-priority burst hint)
  *   8: pwr_press       (live AC/Battery + thermal pressure from userspace)
  *   9: task_prio       (normalized task priority weight: nice +19 -> 0, 0 -> 512, -20 -> 1024)
  *  10: waker_affinity  (1024 if waker is on same LLC/core -> IPC cache locality!)
  *  11: burst_stability (1024 if task runs sustained multi-ms compute bursts, 0 if micro-burst)
+ *  12: tgid_par        (process-group active concurrency: 0=single thread, 1024=5+ parallel threads!)
+ *  13: cache_hot       (L1/L2 cache hotness on prev_cpu: 1024 if <250us ago -> 0 at >4ms)
+ *  14: periodic        (wakeup-interval steadiness: 1024=clockwork periodic timer, 0=aperiodic)
+ *  15: core_cap        (normalized hardware core capacity: E-core ~500..700, P-core/homogeneous 1024)
  *
  * Outputs (Q10):
  *   0: perf_delta      (centered at +512 -> mapped into [perf_min .. perf_max] for scx_bpf_cpuperf_set)
@@ -56,6 +60,7 @@ struct wattdog_nn_weights {
     s32 b1[WATTDOG_NN_HIDDEN];
     s32 w2[WATTDOG_NN_OUT][WATTDOG_NN_HIDDEN];
     s32 b2[WATTDOG_NN_OUT];
+    s32 w_skip[WATTDOG_NN_OUT][WATTDOG_NN_IN];
 };
 
 /*
@@ -63,9 +68,11 @@ struct wattdog_nn_weights {
  */
 struct wattdog_cpu_topo {
     s32 smt_sibling; /* SMT sibling CPU ID, or -1 if none */
-    s32 llc_id;      /* Last-level cache / CCX domain ID */
+    s32 llc_id;      /* Last-level cache / CCX / CCD domain ID */
     u32 core_id;     /* Physical core index */
     u32 capacity;    /* Relative CPU capacity [1..1024] (hybrid P/E-core & preferred core) */
+    u32 pack_rank;   /* Efficiency-first rank [0..nr_cpus-1]: E-cores & CCD0 first, SMT paired */
+    u32 pad;
 };
 
 /*
@@ -83,10 +90,10 @@ struct wattdog_nn_ctrl {
     u64 slice_max_ns;       /* Maximum dynamic timeslice in ns */
     u32 power_pressure;     /* Live AC/Battery + thermal pressure [0..1024] */
     u32 active_cpu_cap;     /* Optional hard cap override (0 = NN controls cluster_width dynamically!) */
-    u32 quarantine_enabled; /* Auto-quarantine chatty low-duty background pollers onto Core 0 */
+    u32 quarantine_enabled; /* Auto-quarantine chatty low-duty background pollers onto anchor core */
     u32 generation;         /* Online CMA-ES generation counter */
     u32 nr_cpus;            /* Online CPU count */
-    u32 pad;
+    u32 has_hybrid_cores;   /* 1 if heterogeneous P/E or big.LITTLE capacities detected */
 };
 
 /*
@@ -97,8 +104,9 @@ struct wattdog_cpu_stats {
     u64 packed;
     u64 spread;
     u64 parked_saves;    /* Wakeups kept inside neural cluster without waking deep-C3 cores */
-    u64 quarantined;     /* Chatty background pollers confined to Core 0 */
+    u64 quarantined;     /* Chatty background pollers confined to anchor/E-core */
     u64 ipc_colocated;   /* Synchronous IPC wakeups colocated onto warm waker core/SMT */
+    u64 tick_skips;      /* Redundant compute ticks skipped via adaptive tick-stride bypass */
     u64 nn_inferences;
     u64 perf_sum;
     u64 perf_samples;

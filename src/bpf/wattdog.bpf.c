@@ -1,9 +1,11 @@
 /*
- * wattdog.bpf.c — In-kernel sched_ext (eBPF) fixed-point Q10 neural network
- * (12 -> 20 ReLU -> 4, 344 params) for energy-optimal, latency-guarded CPU
- * scheduling with Dual-Tier DSQs (PACK_DSQ / SPREAD_DSQ), neural dynamic
- * core-cluster scaling, IPC waker-core colocation, chatty-background
- * quarantine, dynamic timeslicing, and microsecond direct DVFS (cpuperf).
+ * wattdog.bpf.c — In-kernel sched_ext (eBPF) fixed-point Q10 Residual MLP
+ * (16 -> 20 ReLU -> 4 + W_skip 16->4, 488 params) for energy-optimal,
+ * latency-guarded CPU scheduling with Dual-Tier DSQs (PACK_DSQ / SPREAD_DSQ),
+ * hybrid P/E-core efficiency-ordered packing, neural dynamic cluster width,
+ * Zero-IPI sync IPC handoff, C-state-aware warm-core anchoring, process-group
+ * concurrency & cache-hotness features, periodic timer coalescing, adaptive
+ * compute tick-stride bypass, and microsecond direct DVFS (cpuperf).
  *
  * SPDX-License-Identifier: GPL-2.0
  */
@@ -43,6 +45,22 @@ struct {
     __type(value, struct wattdog_cpu_topo);
 } cpu_topo_map SEC(".maps");
 
+/* Efficiency-first pack order: rank [0..nr_cpus-1] -> cpu_id (E-cores & CCD0 first, SMT paired) */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, WATTDOG_MAX_CPUS);
+    __type(key, u32);
+    __type(value, s32);
+} pack_order_map SEC(".maps");
+
+/* Per-process (tgid) active concurrent thread counter -> instant parallel compute detection! */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, u32);
+    __type(value, s32);
+} tgid_active_map SEC(".maps");
+
 /* Per-CPU runtime state readable across CPUs for LLC/SMT core-packing decisions */
 struct cpu_rt_state {
     u64 run_start_ns;
@@ -54,6 +72,8 @@ struct cpu_rt_state {
     u32 is_busy;        /* 0 or 1 */
     u32 last_perf;      /* 0..1024 */
     u32 cur_task_duty;  /* 0..1024: duty ratio of currently running task */
+    u32 tick_stride_cnt;/* Adaptive tick-stride counter for locked-in compute */
+    u32 locked_compute; /* 1 when CPU is in steady sustained compute (skips 3/4 ticks) */
 };
 
 struct {
@@ -78,10 +98,13 @@ struct task_ctx {
     u64 last_stop_ns;
     u64 ewma_run_ns;
     u64 ewma_sleep_ns;
+    u64 ewma_sleep_var_ns;
     u64 last_slice_ns;
+    s32 last_cpu;
     u32 last_packed;
     u32 last_quarantined;
     u32 sync_wake;
+    u32 tgid_counted;
     u32 pad;
 };
 
@@ -205,15 +228,68 @@ static __always_inline s32 get_llc_id(s32 cpu)
     return topo ? topo->llc_id : 0;
 }
 
+static __always_inline s32 get_pack_cpu(u32 rank)
+{
+    if (rank >= WATTDOG_MAX_CPUS)
+        return -1;
+    s32 *cp = bpf_map_lookup_elem(&pack_order_map, &rank);
+    return cp ? *cp : (s32)rank;
+}
+
 /*
- * Fixed-point Q10 MLP forward pass (12 -> 20 branchless ReLU -> 4) inside the kernel.
- * Declared as a global (__hidden) BPF subprogram so the Linux verifier validates it
- * ONCE in complete isolation (~400 insns) instead of re-verifying per caller branch path.
+ * Fixed-point Q10 Residual MLP forward pass (16 -> 20 branchless ReLU -> 4 + W_skip 16->4).
+ * Declared as a global (BTF_FUNC_GLOBAL) BPF subprogram so the Linux verifier validates it
+ * ONCE in complete isolation (~550 insns) instead of re-verifying per caller branch path.
  */
 struct nn_io {
     s32 feat[WATTDOG_NN_IN];
     s32 out[WATTDOG_NN_OUT];
 };
+
+struct feat_args {
+    u64 now;
+    u64 wake_flags;
+    u64 ewma_run_ns;
+    u64 ewma_sleep_ns;
+    u64 ewma_sleep_var_ns;
+    u64 last_run_ns;
+    u64 last_stop_ns;
+    s32 cpu;
+    s32 waker_cpu;
+    s32 last_cpu;
+    u32 weight;
+    u32 tgid;
+    u32 in_tick;
+    u32 has_tctx;
+};
+
+struct policy_out {
+    u32 perf_target;
+    s32 pack_bias;
+    u64 slice_ns;
+    u32 cluster_cap;
+    u32 quarantined;
+};
+
+/* Per-CPU scratchpad for NN features/outputs/policy: frees ~200B of BPF stack! */
+struct nn_scratch {
+    struct feat_args fa;
+    struct nn_io io;
+    struct policy_out po;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, u32);
+    __type(value, struct nn_scratch);
+} nn_scratch_map SEC(".maps");
+
+static __always_inline struct nn_scratch *get_nn_scratch(void)
+{
+    u32 zero = 0;
+    return bpf_map_lookup_elem(&nn_scratch_map, &zero);
+}
 
 __noinline int wattdog_nn_infer(u32 slot, struct nn_io *io)
 {
@@ -228,13 +304,24 @@ __noinline int wattdog_nn_infer(u32 slot, struct nn_io *io)
     s64 out1 = (s64)w->b2[1] << WATTDOG_NN_SHIFT;
     s64 out2 = (s64)w->b2[2] << WATTDOG_NN_SHIFT;
     s64 out3 = (s64)w->b2[3] << WATTDOG_NN_SHIFT;
-    u32 j;
 
+    /* Direct linear residual skip highway (W_skip: 16 -> 4) via bpf_for (tiny stack!) */
+    u32 i;
+    bpf_for(i, 0, WATTDOG_NN_IN) {
+        s64 xi = (s64)io->feat[i];
+        out0 += (s64)w->w_skip[0][i] * xi;
+        out1 += (s64)w->w_skip[1][i] * xi;
+        out2 += (s64)w->w_skip[2][i] * xi;
+        out3 += (s64)w->w_skip[3][i] * xi;
+    }
+
+    /* Non-linear 20-neuron branchless ReLU hidden layer */
+    u32 j;
     bpf_for(j, 0, WATTDOG_NN_HIDDEN) {
         s64 acc = (s64)w->b1[j] << WATTDOG_NN_SHIFT;
-        #pragma unroll
-        for (int i = 0; i < WATTDOG_NN_IN; i++) {
-            acc += (s64)w->w1[j][i] * (s64)io->feat[i];
+        u32 k;
+        bpf_for(k, 0, WATTDOG_NN_IN) {
+            acc += (s64)w->w1[j][k] * (s64)io->feat[k];
         }
         s32 h = relu_branchless((s32)(acc >> WATTDOG_NN_SHIFT));
         out0 += (s64)w->w2[0][j] * (s64)h;
@@ -250,30 +337,9 @@ __noinline int wattdog_nn_infer(u32 slot, struct nn_io *io)
     return 0;
 }
 
-struct feat_args {
-    u64 now;
-    u64 wake_flags;
-    u64 ewma_run_ns;
-    u64 ewma_sleep_ns;
-    u64 last_run_ns;
-    s32 cpu;
-    s32 waker_cpu;
-    u32 weight;
-    u32 in_tick;
-    u32 has_tctx;
-};
-
-struct policy_out {
-    u32 perf_target;
-    s32 pack_bias;
-    u64 slice_ns;
-    u32 cluster_cap;
-    u32 quarantined;
-};
-
 /*
- * Build the 12 normalized Q10 [0..1024] input features for the in-kernel NN.
- * Global (__hidden) BPF subprogram -> verified ONCE independently of callers!
+ * Build the 16 normalized Q10 [0..1024] input features for the in-kernel Residual NN.
+ * Global (BTF_FUNC_GLOBAL) BPF subprogram -> verified ONCE independently of callers!
  */
 __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
 {
@@ -387,6 +453,37 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
             waker_aff = 640;
     }
 
+    /* f[12]: Process-group active concurrency (0=single thread, 1024=5+ parallel sibling threads!) */
+    u32 tgid_par = 0;
+    u32 tgid_key = a->tgid;
+    s32 *tcnt = bpf_map_lookup_elem(&tgid_active_map, &tgid_key);
+    if (tcnt && *tcnt > 1)
+        tgid_par = clamp_u32((u32)(*tcnt - 1) * 256, 0, 1024);
+
+    /* f[13]: L1/L2 cache hotness on prev_cpu (1024 if ran <250us ago -> 0 at >4.3ms) */
+    u32 cache_hot = 0;
+    if (a->has_tctx && a->last_cpu == cpu && a->last_stop_ns > 0 && now > a->last_stop_ns) {
+        u64 dt_us = (now - a->last_stop_ns) >> 10;
+        if (dt_us <= 250)
+            cache_hot = 1024;
+        else if (dt_us < 4346)
+            cache_hot = clamp_u32((u32)(1024 - ((dt_us - 250) >> 2)), 0, 1024);
+    }
+
+    /* f[14]: Wakeup-interval periodicity (1024=steady clockwork timer, 0=aperiodic/bursty) */
+    u32 periodic = 0;
+    if (a->has_tctx && a->ewma_sleep_ns > 500000ULL) {
+        u64 s_us = a->ewma_sleep_ns >> 10;
+        u64 v_us = a->ewma_sleep_var_ns >> 10;
+        u64 jitter_q10 = (v_us << 10) / (s_us + 1);
+        if (jitter_q10 < 1024)
+            periodic = (u32)(1024 - jitter_q10);
+    }
+
+    /* f[15]: Hardware core capacity (E-core/LITTLE ~400..700, P-core/homogeneous 1024) */
+    struct wattdog_cpu_topo *cur_topo = get_cpu_topo(cpu);
+    u32 core_cap = cur_topo ? clamp_u32(cur_topo->capacity, 1, 1024) : 1024;
+
     io->feat[0] = (s32)util;
     io->feat[1] = (s32)runq_pressure;
     io->feat[2] = (s32)wake_rate;
@@ -399,6 +496,10 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
     io->feat[9] = (s32)prio_norm;
     io->feat[10] = (s32)waker_aff;
     io->feat[11] = (s32)burst_stab;
+    io->feat[12] = (s32)tgid_par;
+    io->feat[13] = (s32)cache_hot;
+    io->feat[14] = (s32)periodic;
+    io->feat[15] = (s32)core_cap;
     return 0;
 }
 
@@ -559,20 +660,19 @@ __noinline int wattdog_eval_policy(struct feat_args *a, struct nn_io *io, u32 tg
 }
 
 /*
- * C-State-Aware Warm-Core Packing inside the NN's dynamic cluster ceiling.
- * Single-pass scan (works for both adjacent-SMT AMD and strided-SMT Intel) +
- * O(1) bitmask spillover via scx_bpf_pick_idle_cpu().
- * - Prefers an idle SMT sibling on an already-awake C0 core (0us wake latency, 0 C3 exits!)
- * - Otherwise picks the WARMEST idle CPU (most recent last_stop_ns -> still in C1/C2 1-18us
- *   instead of cold C3 350us!) inside [start_cpu .. cap_limit), keeping upper cores in CC6/C3!
- * - `start_cpu = 2` isolates crisp foreground UI onto Core 1 when Core 0 is actively running
- *   quarantined background batch work.
+ * Hybrid-Aware C-State Warm-Core Packing inside the NN's dynamic cluster ceiling.
+ * Walks efficiency-first `pack_order_map` (E-cores & CCD0 first, SMT siblings paired):
+ * - On Intel P+E / ARM big.LITTLE / AMD Zen4c: packs onto E-cores while P-cores sleep!
+ * - On Dual-CCD AMD: packs onto CCD 0 while CCD 1 stays power-gated!
+ * - On all CPUs: prefers an idle SMT sibling on an awake C0 core (0us wake latency!),
+ *   otherwise picks the WARMEST idle CPU (largest last_stop_ns -> C1/C2 1-18us instead
+ *   of cold C3 350us!) inside [start_rank .. cap_limit).
  */
 static __always_inline s32 pick_packed_cpu(
     struct task_struct *p,
     s32 prev_cpu,
     u32 nr_cpus,
-    u32 start_cpu,
+    u32 start_rank,
     u32 active_cpu_cap,
     bool prefer_clean_core,
     bool strict_quarantine,
@@ -585,12 +685,13 @@ static __always_inline s32 pick_packed_cpu(
     u32 cap_limit = (active_cpu_cap > 0 && active_cpu_cap < full_limit)
         ? active_cpu_cap
         : full_limit;
-    if (start_cpu >= cap_limit)
-        start_cpu = 0;
+    if (start_rank >= cap_limit)
+        start_rank = 0;
 
-    /* 1. Fast path: prev_cpu within [start_cpu .. cap_limit) & idle -> reuse warm L1/L2 */
-    if (prev_cpu >= (s32)start_cpu && (u32)prev_cpu < cap_limit) {
-        s32 prev_sib = get_smt_sibling(prev_cpu);
+    /* 1. Fast path: prev_cpu within efficiency rank [start_rank .. cap_limit) & idle -> warm L1/L2 */
+    struct wattdog_cpu_topo *prev_topo = get_cpu_topo(prev_cpu);
+    if (prev_topo && prev_topo->pack_rank >= start_rank && prev_topo->pack_rank < cap_limit) {
+        s32 prev_sib = prev_topo->smt_sibling;
         struct cpu_rt_state *prev_sib_st = get_cpu_state(prev_sib);
         bool sib_busy = prev_sib_st && prev_sib_st->is_busy;
         bool want_prev = prefer_clean_core ? !sib_busy : sib_busy;
@@ -603,20 +704,25 @@ static __always_inline s32 pick_packed_cpu(
         }
     }
 
-    /* 2. Single-pass warm-core scan inside [start_cpu .. cap_limit):
-     *    tracks the most recently active idle CPU (largest last_stop_ns -> C1/C2 warm!). */
+    /* 2. Single-pass efficiency-ordered warm-core scan inside [start_rank .. cap_limit) */
     s32 warmest_idle = -1;
     u64 warmest_stop_ns = 0;
-    u32 c;
-    bpf_for(c, start_cpu, cap_limit) {
-        struct wattdog_cpu_topo *topo = get_cpu_topo((s32)c);
-        if (!topo || topo->llc_id != prev_llc)
+    u32 r;
+    bpf_for(r, start_rank, cap_limit) {
+        s32 c = get_pack_cpu(r);
+        if (c < 0 || (u32)c >= nr_cpus)
             continue;
-        struct cpu_rt_state *cst = get_cpu_state((s32)c);
+        struct wattdog_cpu_topo *topo = get_cpu_topo(c);
+        if (!topo)
+            continue;
+        /* Respect LLC locality on homogeneous multi-LLC unless strict quarantine targets CCD0/E-core */
+        if (!strict_quarantine && topo->llc_id != prev_llc && r >= 2)
+            continue;
+        struct cpu_rt_state *cst = get_cpu_state(c);
         s32 sib = topo->smt_sibling;
 
         if (cst && cst->is_busy) {
-            if (!prefer_clean_core && sib >= (s32)start_cpu &&
+            if (!prefer_clean_core && sib >= 0 &&
                 bpf_cpumask_test_cpu(sib, p->cpus_ptr) &&
                 scx_bpf_test_and_clear_cpu_idle(sib)) {
                 *is_idle = true;
@@ -630,16 +736,16 @@ static __always_inline s32 pick_packed_cpu(
         bool sib_busy = sst && sst->is_busy;
         if (!prefer_clean_core && sib_busy &&
             bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
-            scx_bpf_test_and_clear_cpu_idle((s32)c)) {
+            scx_bpf_test_and_clear_cpu_idle(c)) {
             *is_idle = true;
             *kept_in_cap = cap_limit < full_limit;
-            return (s32)c;
+            return c;
         }
 
         if (bpf_cpumask_test_cpu(c, p->cpus_ptr)) {
             u64 stop_ns = cst ? cst->last_stop_ns : 0;
             if (warmest_idle < 0 || stop_ns > warmest_stop_ns) {
-                warmest_idle = (s32)c;
+                warmest_idle = c;
                 warmest_stop_ns = stop_ns;
             }
         }
@@ -652,14 +758,18 @@ static __always_inline s32 pick_packed_cpu(
         return warmest_idle;
     }
 
-    /* 4. If all capped CPUs are busy and PACK_DSQ isn't backed up, stay in cluster instead of waking C3 cores
-     *    (skipped for crisp UI bursts so interactive latency never queues behind a busy cluster). */
+    /* 4. If all capped CPUs are busy and PACK_DSQ isn't backed up, stay in cluster instead of waking C3/P cores */
+    s32 anchor = get_pack_cpu(start_rank);
+    if (anchor < 0)
+        anchor = 0;
     if (cap_limit < full_limit && !prefer_clean_core && !allow_spill_fast) {
         s32 pack_q = scx_bpf_dsq_nr_queued(PACK_DSQ);
         s32 spill_thresh = strict_quarantine ? 6 : 3;
-        if (pack_q < spill_thresh && bpf_cpumask_test_cpu(start_cpu, p->cpus_ptr)) {
+        if (pack_q < spill_thresh && bpf_cpumask_test_cpu(anchor, p->cpus_ptr)) {
             *kept_in_cap = true;
-            return (prev_cpu >= (s32)start_cpu && (u32)prev_cpu < cap_limit) ? prev_cpu : (s32)start_cpu;
+            return (prev_topo && prev_topo->pack_rank >= start_rank && prev_topo->pack_rank < cap_limit)
+                ? prev_cpu
+                : anchor;
         }
     }
 
@@ -674,22 +784,49 @@ static __always_inline s32 pick_packed_cpu(
 }
 
 /*
- * Latency-first spread: preserve L2 cache if prev_cpu's physical core is idle,
- * otherwise grab a fully idle physical core via SCX_PICK_IDLE_CORE.
+ * Latency-first spread: on hybrid P/E CPUs prefer an idle high-capacity P-core;
+ * preserve L2 cache if prev_cpu's physical core is idle, else SCX_PICK_IDLE_CORE.
  */
 static __always_inline s32 pick_spread_cpu(
     struct task_struct *p,
     s32 prev_cpu,
     u64 wake_flags,
+    u32 nr_cpus,
+    bool has_hybrid,
+    bool skip_prev_fastpath,
     bool *is_idle)
 {
-    s32 prev_sib = get_smt_sibling(prev_cpu);
+    struct wattdog_cpu_topo *prev_topo = get_cpu_topo(prev_cpu);
+    bool prev_is_perf = !has_hybrid || !prev_topo || prev_topo->capacity >= 896;
+    s32 prev_sib = prev_topo ? prev_topo->smt_sibling : -1;
     struct cpu_rt_state *prev_sib_st = get_cpu_state(prev_sib);
-    if ((!prev_sib_st || !prev_sib_st->is_busy) &&
+    if (!skip_prev_fastpath && prev_is_perf && (!prev_sib_st || !prev_sib_st->is_busy) &&
         bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
         scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
         *is_idle = true;
         return prev_cpu;
+    }
+
+    /* On hybrid P/E or big.LITTLE silicon, scan reverse pack_order (P-cores first!) */
+    if (has_hybrid) {
+        u32 limit = nr_cpus > MAX_PACK_SCAN ? MAX_PACK_SCAN : nr_cpus;
+        u32 k;
+        bpf_for(k, 0, limit) {
+            u32 rank = limit - 1 - k;
+            s32 c = get_pack_cpu(rank);
+            if (c < 0 || (u32)c >= nr_cpus)
+                continue;
+            struct wattdog_cpu_topo *topo = get_cpu_topo(c);
+            if (!topo || topo->capacity < 896)
+                break; /* pack_order is sorted by capacity ASC -> reached E-cores */
+            struct cpu_rt_state *sst = get_cpu_state(topo->smt_sibling);
+            if ((!sst || !sst->is_busy) &&
+                bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
+                scx_bpf_test_and_clear_cpu_idle(c)) {
+                *is_idle = true;
+                return c;
+            }
+        }
     }
 
     s32 idle_core = scx_bpf_pick_idle_cpu(p->cpus_ptr, SCX_PICK_IDLE_CORE);
@@ -725,6 +862,13 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             u64 sleep_ns = now - tctx->last_stop_ns;
             if (sleep_ns > 1000000000ULL)
                 sleep_ns = 1000000000ULL;
+            /* Track wakeup-interval jitter EWMA for periodic timer coalescing */
+            if (tctx->ewma_sleep_ns > 0) {
+                u64 diff = sleep_ns > tctx->ewma_sleep_ns
+                    ? (sleep_ns - tctx->ewma_sleep_ns)
+                    : (tctx->ewma_sleep_ns - sleep_ns);
+                tctx->ewma_sleep_var_ns = (tctx->ewma_sleep_var_ns * 3 + diff) >> 2;
+            }
             tctx->ewma_sleep_ns = (tctx->ewma_sleep_ns * 3 + sleep_ns) >> 2;
         }
         tctx->sync_wake = (wake_flags & SCX_WAKE_SYNC) ? 1 : 0;
@@ -739,30 +883,37 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
     u32 cluster_cap = ctrl ? ctrl->nr_cpus : 16;
     bool packed_decision = false;
     bool quarantined_decision = false;
+    u32 tgid_par_feat = 0;
+    u32 periodic_feat = 0;
 
     if (ctrl && ctrl->nn_enabled) {
-        struct feat_args fa = {
-            .now = now,
-            .wake_flags = wake_flags,
-            .ewma_run_ns = tctx ? tctx->ewma_run_ns : 0,
-            .ewma_sleep_ns = tctx ? tctx->ewma_sleep_ns : 0,
-            .last_run_ns = tctx ? tctx->last_run_ns : 0,
-            .cpu = prev_cpu,
-            .waker_cpu = waker_cpu,
-            .weight = p->scx.weight,
-            .in_tick = 0,
-            .has_tctx = tctx ? 1 : 0,
-        };
-        struct nn_io io = {};
-        struct policy_out po = {};
-        if (wattdog_build_features(&fa, &io) == 0 &&
-            wattdog_nn_infer(ctrl->active_slot & 1, &io) == 0 &&
-            wattdog_eval_policy(&fa, &io, p->tgid, &po) == 0) {
-            perf_target = po.perf_target;
-            pack_bias = po.pack_bias;
-            slice_ns = po.slice_ns;
-            cluster_cap = po.cluster_cap;
-            quarantined_decision = po.quarantined != 0;
+        struct nn_scratch *sc = get_nn_scratch();
+        if (sc) {
+            sc->fa.now = now;
+            sc->fa.wake_flags = wake_flags;
+            sc->fa.ewma_run_ns = tctx ? tctx->ewma_run_ns : 0;
+            sc->fa.ewma_sleep_ns = tctx ? tctx->ewma_sleep_ns : 0;
+            sc->fa.ewma_sleep_var_ns = tctx ? tctx->ewma_sleep_var_ns : 0;
+            sc->fa.last_run_ns = tctx ? tctx->last_run_ns : 0;
+            sc->fa.last_stop_ns = tctx ? tctx->last_stop_ns : 0;
+            sc->fa.cpu = prev_cpu;
+            sc->fa.waker_cpu = waker_cpu;
+            sc->fa.last_cpu = tctx ? tctx->last_cpu : -1;
+            sc->fa.weight = p->scx.weight;
+            sc->fa.tgid = p->tgid;
+            sc->fa.in_tick = 0;
+            sc->fa.has_tctx = tctx ? 1 : 0;
+            if (wattdog_build_features(&sc->fa, &sc->io) == 0 &&
+                wattdog_nn_infer(ctrl->active_slot & 1, &sc->io) == 0 &&
+                wattdog_eval_policy(&sc->fa, &sc->io, p->tgid, &sc->po) == 0) {
+                perf_target = sc->po.perf_target;
+                pack_bias = sc->po.pack_bias;
+                slice_ns = sc->po.slice_ns;
+                cluster_cap = sc->po.cluster_cap;
+                quarantined_decision = sc->po.quarantined != 0;
+                tgid_par_feat = (u32)sc->io.feat[12];
+                periodic_feat = (u32)sc->io.feat[14];
+            }
         }
 
         s32 qlen = scx_bpf_dsq_nr_queued(PACK_DSQ) + scx_bpf_dsq_nr_queued(SPREAD_DSQ);
@@ -818,35 +969,38 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             last_quarantine_ns = now;
 
         if (!ipc_placed) {
-            bool fresh_parallel = !quarantined_decision &&
-                tctx && tctx->ewma_run_ns == 0 && tctx->ewma_sleep_ns == 0 &&
-                active_cpus_approx >= 1;
+            /* Instant parallel compute detection on microsecond 1 via tgid_par OR fresh multi-thread launch! */
+            bool fresh_parallel = !quarantined_decision && (
+                (tctx && tctx->ewma_run_ns == 0 && tctx->ewma_sleep_ns == 0 &&
+                 (tgid_par_feat >= 256 || active_cpus_approx >= 1)) ||
+                (tgid_par_feat >= 512 && pack_bias <= 0)
+            );
             bool crisp_ui = !quarantined_decision && tctx &&
                 tctx->ewma_run_ns > 0 && tctx->ewma_run_ns < 450000ULL &&
-                tctx->ewma_sleep_ns >= 2500000ULL;
+                (tctx->ewma_sleep_ns >= 2500000ULL || periodic_feat >= 700);
             if (!fresh_parallel && (quarantined_decision || pack_bias > 0 || crisp_ui) && qlen < 4) {
                 bool kept_in_cap = false;
                 u32 qcap = ctrl->nr_cpus >= 2 ? 2 : 1;
                 bool core0_dirty = last_quarantine_ns > 0 && now > last_quarantine_ns &&
                     (now - last_quarantine_ns) < 50000000ULL;
-                u32 start_cpu = 0;
+                u32 start_rank = 0;
                 u32 eff_cap = cluster_cap;
                 bool clean_pref = false;
+                s32 anchor0 = get_pack_cpu(0);
+                if (anchor0 < 0)
+                    anchor0 = 0;
                 if (quarantined_decision) {
                     eff_cap = qcap;
                 } else if (crisp_ui) {
-                    /* Warm-C0 Anchor:
-                     * Keep crisp UI bursts tightly on Core 0 (CPUs 0..1) so Core 0 stays
-                     * warm in C0/C1/C2 (0-18us wake instead of 350us C3 cold exit!) and
-                     * Cores 1..7 (7/8 physical cores!) remain in uninterrupted deep C3!
-                     * When Core 0 is busy running a quarantined batch task, preempt-kick it
-                     * directly on already-awake C0 Core 0 instead of waking cold Core 1! */
-                    start_cpu = 0;
+                    /* Warm-C0 Anchor + Periodic Timer Phase Coalescing:
+                     * Keep crisp/periodic UI bursts tightly on the efficiency anchor core so
+                     * it stays warm in C0/C1/C2 (0-18us wake instead of 350us C3 cold exit!)
+                     * while remaining physical cores stay in uninterrupted deep C3! */
+                    start_rank = 0;
                     eff_cap = qcap;
                     clean_pref = false;
-                    if (core0_dirty && bpf_cpumask_test_cpu(0, p->cpus_ptr)) {
-                        /* Prefer idle SMT sibling on already-awake Core 0; if both busy, kick CPU 0 */
-                        s32 sib0 = get_smt_sibling(0);
+                    if (core0_dirty && bpf_cpumask_test_cpu(anchor0, p->cpus_ptr)) {
+                        s32 sib0 = get_smt_sibling(anchor0);
                         if (sib0 >= 0 && bpf_cpumask_test_cpu(sib0, p->cpus_ptr) &&
                             scx_bpf_test_and_clear_cpu_idle(sib0)) {
                             cpu = sib0;
@@ -855,18 +1009,18 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
                             if (st)
                                 st->parked_saves++;
                             goto cpu_picked;
-                        } else if (scx_bpf_test_and_clear_cpu_idle(0)) {
-                            cpu = 0;
+                        } else if (scx_bpf_test_and_clear_cpu_idle(anchor0)) {
+                            cpu = anchor0;
                             is_idle = true;
                             packed_decision = true;
                             if (st)
                                 st->parked_saves++;
                             goto cpu_picked;
                         } else {
-                            cpu = 0;
+                            cpu = anchor0;
                             is_idle = true;
                             packed_decision = true;
-                            scx_bpf_kick_cpu(0, SCX_KICK_PREEMPT);
+                            scx_bpf_kick_cpu(anchor0, SCX_KICK_PREEMPT);
                             if (st) {
                                 st->parked_saves++;
                                 st->preempt_kicks++;
@@ -876,7 +1030,7 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
                     }
                 }
                 cpu = pick_packed_cpu(
-                    p, prev_cpu, ctrl->nr_cpus, start_cpu, eff_cap,
+                    p, prev_cpu, ctrl->nr_cpus, start_rank, eff_cap,
                     clean_pref, quarantined_decision, crisp_ui, &is_idle, &kept_in_cap);
                 packed_decision = true;
                 if (st) {
@@ -886,7 +1040,9 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
                         st->parked_saves++;
                 }
             } else {
-                cpu = pick_spread_cpu(p, prev_cpu, wake_flags, &is_idle);
+                cpu = pick_spread_cpu(
+                    p, prev_cpu, wake_flags, ctrl->nr_cpus,
+                    ctrl->has_hybrid_cores != 0, fresh_parallel, &is_idle);
                 packed_decision = false;
             }
         }
@@ -946,7 +1102,7 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
         s32 cur_cpu = scx_bpf_task_cpu(p);
         s32 sib = get_smt_sibling(cur_cpu);
         struct cpu_rt_state *sib_st = get_cpu_state(sib);
-        if (!sib_st || !sib_st->is_busy || sib_st->cur_task_duty <= 512) {
+        if (!sib_st || !sib_st->is_busy) {
             scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, enq_flags);
             return;
         }
@@ -998,12 +1154,14 @@ void BPF_STRUCT_OPS(wattdog_dispatch, s32 cpu, struct task_struct *prev)
     if (scx_bpf_dsq_move_to_local(SPREAD_DSQ, 0))
         return;
 
-    /* 2. Only CPUs inside the NN's live active cluster pull from PACK_DSQ,
-     *    keeping sleeping upper C3/C6 cores undisturbed (with >=6 spillover safety guard). */
+    /* 2. Only CPUs inside the NN's live efficiency-ranked cluster pull from PACK_DSQ,
+     *    keeping sleeping upper C3/P-cores undisturbed (with >=6 spillover safety guard). */
     u32 cap = live_cluster_cap;
     if (cap < 2)
         cap = 2;
-    if ((u32)cpu < cap || scx_bpf_dsq_nr_queued(PACK_DSQ) >= 6)
+    struct wattdog_cpu_topo *topo = get_cpu_topo(cpu);
+    u32 rank = topo ? topo->pack_rank : (u32)cpu;
+    if (rank < cap || scx_bpf_dsq_nr_queued(PACK_DSQ) >= 6)
         scx_bpf_dsq_move_to_local(PACK_DSQ, 0);
 }
 
@@ -1028,10 +1186,24 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
         }
         tctx->last_run_ns = now;
         tctx->enqueued_ns = 0;
+        tctx->last_cpu = cpu;
         u64 r = tctx->ewma_run_ns >> 10;
         u64 s = tctx->ewma_sleep_ns >> 10;
         if (r > 0 || s > 0)
             task_duty = clamp_u32((u32)((r << 10) / (r + s + 1)), 0, 1024);
+
+        /* Track concurrent active threads in this process group (tgid) */
+        if (!tctx->tgid_counted) {
+            u32 tgid_k = p->tgid;
+            s32 *tcnt = bpf_map_lookup_elem(&tgid_active_map, &tgid_k);
+            if (tcnt) {
+                __sync_fetch_and_add(tcnt, 1);
+            } else {
+                s32 one = 1;
+                bpf_map_update_elem(&tgid_active_map, &tgid_k, &one, BPF_ANY);
+            }
+            tctx->tgid_counted = 1;
+        }
     }
 
     if (cst) {
@@ -1095,12 +1267,22 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
     struct task_ctx *tctx = bpf_task_storage_get(&task_ctx_map, p, 0, 0);
 
     u64 run_ns = 0;
-    if (tctx && tctx->last_run_ns > 0 && now > tctx->last_run_ns) {
-        run_ns = now - tctx->last_run_ns;
-        if (run_ns > 1000000000ULL)
-            run_ns = 1000000000ULL;
-        tctx->ewma_run_ns = (tctx->ewma_run_ns * 3 + run_ns) >> 2;
-        tctx->last_stop_ns = now;
+    if (tctx) {
+        if (tctx->last_run_ns > 0 && now > tctx->last_run_ns) {
+            run_ns = now - tctx->last_run_ns;
+            if (run_ns > 1000000000ULL)
+                run_ns = 1000000000ULL;
+            tctx->ewma_run_ns = (tctx->ewma_run_ns * 3 + run_ns) >> 2;
+            tctx->last_stop_ns = now;
+        }
+        tctx->last_cpu = cpu;
+        if (tctx->tgid_counted) {
+            u32 tgid_k = p->tgid;
+            s32 *tcnt = bpf_map_lookup_elem(&tgid_active_map, &tgid_k);
+            if (tcnt && *tcnt > 0)
+                __sync_fetch_and_sub(tcnt, 1);
+            tctx->tgid_counted = 0;
+        }
     }
 
     /* Advance task vtime weighted by task priority weight */
@@ -1112,6 +1294,7 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
             cst->is_busy = 0;
             __sync_fetch_and_sub(&active_cpus_approx, 1);
         }
+        cst->locked_compute = 0;
         u64 total_ns = (cst->last_stop_ns > 0 && now > cst->last_stop_ns)
             ? (now - cst->last_stop_ns)
             : (run_ns + 1);
@@ -1149,8 +1332,9 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
 }
 
 /*
- * Periodic tick hook: re-runs the 12->20->4 in-kernel NN for sustained CPU-bound tasks
- * so compute phases ramp cpuperf, slice, and cluster_width smoothly on-the-fly.
+ * Periodic tick hook: re-runs the 16->20->4+skip in-kernel Residual MLP for sustained
+ * CPU-bound tasks, with Adaptive Tick-Stride Bypass (skips 3/4 redundant ticks once
+ * locked into steady compute with empty SPREAD_DSQ, clean sibling, and calm latency).
  */
 void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
 {
@@ -1159,47 +1343,76 @@ void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
         return;
 
     s32 cpu = scx_bpf_task_cpu(p);
+    struct cpu_rt_state *cur_cst = get_cpu_state(cpu);
+    struct wattdog_cpu_stats *st = get_cpu_stats();
+    s32 spread_q = scx_bpf_dsq_nr_queued(SPREAD_DSQ);
+
+    /* Adaptive Tick-Stride Bypass: cut heavy-compute tick inference overhead by ~75% */
+    if (cur_cst && cur_cst->locked_compute && spread_q == 0) {
+        u64 guard_us = ctrl->lat_guard_ns >> 10;
+        bool lat_ok = guard_us == 0 || cur_cst->ewma_lat_us < (guard_us >> 1);
+        s32 sib = get_smt_sibling(cpu);
+        struct cpu_rt_state *sib_st = get_cpu_state(sib);
+        bool sib_clean = !sib_st || !sib_st->is_busy;
+        if (lat_ok && sib_clean) {
+            cur_cst->tick_stride_cnt++;
+            if ((cur_cst->tick_stride_cnt & 3) != 0) {
+                if (st)
+                    st->tick_skips++;
+                return;
+            }
+        } else {
+            cur_cst->locked_compute = 0;
+        }
+    }
+
     u64 now = bpf_ktime_get_ns();
     struct task_ctx *tctx = bpf_task_storage_get(&task_ctx_map, p, 0, 0);
-    struct wattdog_cpu_stats *st = get_cpu_stats();
+    struct nn_scratch *sc = get_nn_scratch();
+    if (!sc)
+        return;
 
-    struct feat_args fa = {
-        .now = now,
-        .wake_flags = 0,
-        .ewma_run_ns = tctx ? tctx->ewma_run_ns : 0,
-        .ewma_sleep_ns = tctx ? tctx->ewma_sleep_ns : 0,
-        .last_run_ns = tctx ? tctx->last_run_ns : 0,
-        .cpu = cpu,
-        .waker_cpu = -1,
-        .weight = p->scx.weight,
-        .in_tick = 1,
-        .has_tctx = tctx ? 1 : 0,
-    };
-    struct nn_io io = {};
-    struct policy_out po = {};
-    if (wattdog_build_features(&fa, &io) != 0 ||
-        wattdog_nn_infer(ctrl->active_slot & 1, &io) != 0 ||
-        wattdog_eval_policy(&fa, &io, p->tgid, &po) != 0)
+    sc->fa.now = now;
+    sc->fa.wake_flags = 0;
+    sc->fa.ewma_run_ns = tctx ? tctx->ewma_run_ns : 0;
+    sc->fa.ewma_sleep_ns = tctx ? tctx->ewma_sleep_ns : 0;
+    sc->fa.ewma_sleep_var_ns = tctx ? tctx->ewma_sleep_var_ns : 0;
+    sc->fa.last_run_ns = tctx ? tctx->last_run_ns : 0;
+    sc->fa.last_stop_ns = tctx ? tctx->last_stop_ns : 0;
+    sc->fa.cpu = cpu;
+    sc->fa.waker_cpu = -1;
+    sc->fa.last_cpu = tctx ? tctx->last_cpu : cpu;
+    sc->fa.weight = p->scx.weight;
+    sc->fa.tgid = p->tgid;
+    sc->fa.in_tick = 1;
+    sc->fa.has_tctx = tctx ? 1 : 0;
+
+    if (wattdog_build_features(&sc->fa, &sc->io) != 0 ||
+        wattdog_nn_infer(ctrl->active_slot & 1, &sc->io) != 0 ||
+        wattdog_eval_policy(&sc->fa, &sc->io, p->tgid, &sc->po) != 0)
         return;
 
     if (tctx) {
-        tctx->last_slice_ns = po.slice_ns;
+        tctx->last_slice_ns = sc->po.slice_ns;
         /* Dynamically update routing flag during sustained compute so tasks immediately
          * migrate from PACK_DSQ -> SPREAD_DSQ across all physical cores! */
-        tctx->last_packed = po.pack_bias > 0 ? 1 : 0;
-        tctx->last_quarantined = po.quarantined ? 1 : 0;
+        tctx->last_packed = sc->po.pack_bias > 0 ? 1 : 0;
+        tctx->last_quarantined = sc->po.quarantined ? 1 : 0;
     }
-    struct cpu_rt_state *cur_cst = get_cpu_state(cpu);
-    if (cur_cst)
-        cur_cst->cur_task_duty = (u32)io.feat[3];
+
+    if (cur_cst) {
+        cur_cst->cur_task_duty = (u32)sc->io.feat[3];
+        cur_cst->locked_compute =
+            (sc->io.feat[11] >= 896 && sc->po.pack_bias <= -256 && spread_q == 0) ? 1 : 0;
+    }
 
     /* Anti-SMT-contention rebalance: if a sustained compute thread shares a physical
-     * core with another heavy compute thread AND a fully idle physical core exists,
-     * wake the idle core and reschedule cleanly onto SPREAD_DSQ! */
-    if (io.feat[11] >= 512 && po.pack_bias <= 0) {
+     * core with another task AND a fully idle physical core exists, wake the idle core
+     * and reschedule cleanly onto SPREAD_DSQ! */
+    if (sc->io.feat[11] >= 512 && sc->po.pack_bias <= 0) {
         s32 sib = get_smt_sibling(cpu);
         struct cpu_rt_state *sib_st = get_cpu_state(sib);
-        if (sib_st && sib_st->is_busy && sib_st->cur_task_duty > 640) {
+        if (sib_st && sib_st->is_busy) {
             s32 idle_c = scx_bpf_pick_idle_cpu(p->cpus_ptr, SCX_PICK_IDLE_CORE);
             if (idle_c >= 0) {
                 scx_bpf_kick_cpu(idle_c, SCX_KICK_IDLE);
@@ -1208,9 +1421,9 @@ void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
         }
     }
     if (st)
-        st->last_util = (u32)io.feat[0];
+        st->last_util = (u32)sc->io.feat[0];
 
-    apply_cpuperf(cpu, po.perf_target, st);
+    apply_cpuperf(cpu, sc->po.perf_target, st);
 }
 
 void BPF_STRUCT_OPS(wattdog_enable, struct task_struct *p)

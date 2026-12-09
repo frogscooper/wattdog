@@ -50,6 +50,7 @@ pub struct KernelBenchSummary {
     pub avg_cluster_cap: f64,
     pub pack_ratio_pct: f64,
     pub ipc_colocated: u64,
+    pub tick_skips: u64,
     pub parked_saves: u64,
     pub quarantined: u64,
     pub guard_trips: u64,
@@ -76,7 +77,7 @@ pub struct BenchOptions<'a> {
     pub profile: PowerProfile,
     pub guided_dvfs: bool,
     pub nn_only: bool,
-    pub initial_weights: NnWeights,
+    pub initial_bank: [NnWeights; 3],
     pub save_weights_path: Option<&'a Path>,
     pub markdown: bool,
     pub json: bool,
@@ -97,7 +98,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
 
     if !opts.json {
         println!(
-            "wattdog bench — Stock Linux vs In-Kernel sched_ext NN (12->20->4 Q10, 344 params | profile={} | nn_only={} | guided_dvfs={})",
+            "wattdog bench — Stock Linux vs In-Kernel sched_ext Residual NN (16->20->4+skip Q10, 488×3 params | profile={} | nn_only={} | guided_dvfs={})",
             opts.profile.label(),
             opts.nn_only,
             opts.guided_dvfs && !opts.nn_only
@@ -115,7 +116,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
     let cpu_cap = opts.profile.active_cpu_cap(nr_cpus, probe_hw.on_battery);
 
     // Optional one-time online CMA-ES warmup before interleaved A/B rounds
-    let mut trained_weights = opts.initial_weights.clone();
+    let mut trained_bank = opts.initial_bank.clone();
     if opts.warmup_secs > 0 {
         if !opts.json {
             println!(
@@ -136,7 +137,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             nn_enabled: true,
         };
         let mut sched =
-            WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
+            WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_bank[1], &cfg)?;
         let mut dvfs = DynamicDvfsController::with_options(
             !opts.nn_only,
             true,
@@ -154,7 +155,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             probe_hw.c0_active_pct,
             0,
         );
-        let mut cma = OnlineCmaEs::new(trained_weights.clone(), lg as f64, 0x5741_5454);
+        let mut cma = OnlineCmaEs::new(trained_bank[1].clone(), lg as f64, 0x5741_5454);
         let _ = sched.hot_swap_weights(&cma.current_candidate(), 0);
         let _ = sched.read_stats_delta();
         let _ = tel.sample_fast();
@@ -171,6 +172,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 guard_trips: ks.lat_guard_trips,
                 c3_pct: hw.deepest_cstate_pct,
                 active_util_frac: hw.c0_active_pct / 100.0,
+                edp_score: None,
             });
             let target = if rejected { &cma.best_weights } else { &next_w };
             let _ = sched.hot_swap_weights(target, cma.generation);
@@ -187,9 +189,14 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             );
         }
         drop(dvfs);
-        trained_weights = cma.best_weights.clone();
+        trained_bank[1] = cma.best_weights.clone();
         if let Some(save_path) = opts.save_weights_path {
-            let _ = trained_weights.save_profile(save_path, cma.generation, cma.best_loss);
+            let _ = trained_bank[1].save_profile_with_regimes(
+                save_path,
+                cma.generation,
+                cma.best_loss,
+                Some(trained_bank.clone()),
+            );
         }
         if !opts.json {
             println!(
@@ -242,7 +249,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 nn_enabled: true,
             };
             let mut sched =
-                WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
+                WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_bank[0], &cfg)?;
             let mut dvfs = DynamicDvfsController::with_options(
                 !opts.nn_only,
                 true,
@@ -264,6 +271,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             let mut live_ctx = LiveBenchCtx {
                 sched: &mut sched,
                 dvfs: &mut dvfs,
+                regime_bank: &trained_bank,
                 profile: opts.profile,
                 on_battery: probe_hw.on_battery,
                 batt_pct: probe_hw.battery.as_ref().map(|b| b.capacity_pct),
@@ -271,6 +279,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 acc_inferences: 0,
                 acc_dispatches: 0,
                 acc_ipc: 0,
+                acc_tick_skips: 0,
                 acc_parked: 0,
                 acc_quar: 0,
                 acc_guard: 0,
@@ -293,6 +302,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             ksummary.nn_inferences += live_ctx.acc_inferences;
             ksummary.dispatches += live_ctx.acc_dispatches;
             ksummary.ipc_colocated += live_ctx.acc_ipc;
+            ksummary.tick_skips += live_ctx.acc_tick_skips;
             ksummary.parked_saves += live_ctx.acc_parked;
             ksummary.quarantined += live_ctx.acc_quar;
             ksummary.guard_trips += live_ctx.acc_guard;
@@ -402,6 +412,7 @@ fn average_rounds(rounds: &[Vec<WorkloadResult>]) -> Vec<WorkloadResult> {
 struct LiveBenchCtx<'a, 'obj> {
     sched: &'a mut WattdogScheduler<'obj>,
     dvfs: &'a mut DynamicDvfsController,
+    regime_bank: &'a [NnWeights; 3],
     profile: PowerProfile,
     on_battery: bool,
     batt_pct: Option<u32>,
@@ -409,6 +420,7 @@ struct LiveBenchCtx<'a, 'obj> {
     acc_inferences: u64,
     acc_dispatches: u64,
     acc_ipc: u64,
+    acc_tick_skips: u64,
     acc_parked: u64,
     acc_quar: u64,
     acc_guard: u64,
@@ -421,10 +433,16 @@ struct LiveBenchCtx<'a, 'obj> {
 }
 
 impl<'a, 'obj> LiveBenchCtx<'a, 'obj> {
+    fn activate_regime(&mut self, regime_idx: usize) {
+        let w = &self.regime_bank[regime_idx.min(2)];
+        let _ = self.sched.hot_swap_weights(w, regime_idx as u32);
+    }
+
     fn absorb(&mut self, ks: &crate::scheduler::KernelStatsDelta) {
         self.acc_inferences += ks.nn_inferences;
         self.acc_dispatches += ks.dispatches;
         self.acc_ipc += ks.ipc_colocated;
+        self.acc_tick_skips += ks.tick_skips;
         self.acc_parked += ks.parked_saves;
         self.acc_quar += ks.quarantined;
         self.acc_guard += ks.lat_guard_trips;
@@ -472,30 +490,45 @@ fn run_suite(
     let dur = Duration::from_secs(secs.max(2));
     let mut out = Vec::new();
 
-    // 1. Idle sit
+    // 1. Idle sit (Regime 0: IdleLight)
+    if let Some(ctx) = live.as_deref_mut() {
+        ctx.activate_regime(0);
+    }
     out.push(measure_workload(tel, "idle", verbose, live.as_deref_mut(), || {
         thread::sleep(dur);
         0.0
     }));
 
-    // 2. Interactive periodic bursts (timer/wakeup scheduling jitter p99)
+    // 2. Interactive periodic bursts (Regime 1: InteractiveMixed)
+    if let Some(ctx) = live.as_deref_mut() {
+        ctx.activate_regime(1);
+    }
     out.push(measure_workload(tel, "interactive-burst", verbose, live.as_deref_mut(), || {
         run_interactive_probe(dur, 4)
     }));
 
-    // 3. IPC ping-pong (synchronous wakeup chain under light background load)
+    // 3. IPC ping-pong (Regime 0: IdleLight)
+    if let Some(ctx) = live.as_deref_mut() {
+        ctx.activate_regime(0);
+    }
     out.push(measure_workload(tel, "ipc-pingpong", verbose, live.as_deref_mut(), || {
         run_ipc_pingpong(dur)
     }));
 
-    // 4. Parallel compute throughput (fixed work -> real wall time, Joules & EDP!)
+    // 4. Parallel compute throughput (Regime 2: ComputeHeavy)
+    if let Some(ctx) = live.as_deref_mut() {
+        ctx.activate_regime(2);
+    }
     let threads = (nr_cpus / 2).clamp(2, 8);
     out.push(measure_workload(tel, "compute-fixed", verbose, live.as_deref_mut(), || {
         run_fixed_compute(threads, 450_000_000);
         0.0
     }));
 
-    // 5. Mixed background batch + foreground interactive latency probe
+    // 5. Mixed background batch + foreground interactive latency probe (Regime 1: InteractiveMixed)
+    if let Some(ctx) = live.as_deref_mut() {
+        ctx.activate_regime(1);
+    }
     out.push(measure_workload(tel, "mixed-bg+ui", verbose, live.as_deref_mut(), || {
         let stop = Arc::new(AtomicBool::new(false));
         let mut bg = Vec::new();
@@ -724,7 +757,7 @@ fn print_table(report: &BenchReport) {
     }
     let k = &report.kernel;
     println!(
-        "\nKernel NN Summary: inferences={}  dispatches={}  avg_perf={:.0}/1024  avg_slice={:.2}ms  avg_cluster={:.1}CPUs  pack={:.1}%  ipc_coloc={}  parked={}  quar={}  guard={}",
+        "\nKernel NN Summary: inferences={}  dispatches={}  avg_perf={:.0}/1024  avg_slice={:.2}ms  avg_cluster={:.1}CPUs  pack={:.1}%  ipc_coloc={}  tick_skips={}  parked={}  quar={}  guard={}",
         k.nn_inferences,
         k.dispatches,
         k.avg_perf,
@@ -732,6 +765,7 @@ fn print_table(report: &BenchReport) {
         k.avg_cluster_cap,
         k.pack_ratio_pct,
         k.ipc_colocated,
+        k.tick_skips,
         k.parked_saves,
         k.quarantined,
         k.guard_trips,
@@ -740,7 +774,8 @@ fn print_table(report: &BenchReport) {
 
 /// Dedicated live silicon auto-calibrator (`wattdog train`): evolves all 3 regimes
 /// (`IdleLight`, `InteractiveMixed`, `ComputeHeavy`) directly on your exact CPU's RAPL
-/// microjoules and in-kernel latency histograms, saving the winning weights to `weights_path`.
+/// microjoules, true Compute EDP (`Joules * wall_secs`), and in-kernel latency histograms,
+/// saving the winning 3-regime Residual NN weights to `weights_path`.
 pub fn run_silicon_trainer(
     profile: PowerProfile,
     lat_budget_us: u64,
@@ -757,11 +792,14 @@ pub fn run_silicon_trainer(
     let cpu_cap = profile.active_cpu_cap(nr_cpus, probe.on_battery);
 
     println!(
-        "=== wattdog live silicon trainer (12->20->4 Q10, 344×3 params | profile={} | guided_dvfs={guided_dvfs}) ===",
+        "=== wattdog live silicon trainer (16->20->4+skip Q10, 488×3 params | profile={} | guided_dvfs={guided_dvfs}) ===",
         profile.label()
     );
     println!(
-        "Calibrating 3 regimes × {gens_per_regime} gen(s) (7 candidates/gen) directly on real RAPL + kernel p99...\n"
+        "Stage 1: fast 148-param output+skip adaptation -> Stage 2: full 488-param refinement"
+    );
+    println!(
+        "Calibrating 3 regimes × {gens_per_regime} gen(s) (7 candidates/gen) on RAPL + true Compute EDP + p99...\n"
     );
 
     let cfg = SchedulerConfig {
@@ -778,22 +816,25 @@ pub fn run_silicon_trainer(
 
     let mut open_obj = MaybeUninit::<OpenObject>::uninit();
     let mut sched = WattdogScheduler::attach(&mut open_obj, nr_cpus, &initial_bank[0], &cfg)?;
-    let mut dvfs = DynamicDvfsController::with_options(true, true, guided_dvfs, false);
-    dvfs.update(
-        profile,
-        ThermalPolicy::Balanced,
-        None,
-        probe.hwmon.cpu_temp_c,
-        probe.on_battery,
-        probe.battery.as_ref().map(|b| b.capacity_pct),
-        256.0,
-        10.0,
-        0,
-    );
+    let mut dvfs = DynamicDvfsController::with_options(false, true, guided_dvfs, false);
+    if guided_dvfs {
+        dvfs = DynamicDvfsController::with_options(true, true, true, false);
+        dvfs.update(
+            profile,
+            ThermalPolicy::Balanced,
+            None,
+            probe.hwmon.cpu_temp_c,
+            probe.on_battery,
+            probe.battery.as_ref().map(|b| b.capacity_pct),
+            256.0,
+            10.0,
+            0,
+        );
+    }
 
     let mut bank = crate::nn::RegimeCmaBank::new(initial_bank, lg as f64, 0x5452_4149);
-    let eval_dur = Duration::from_millis(700);
-    let threads = (nr_cpus / 2).clamp(2, 6);
+    let eval_dur = Duration::from_millis(750);
+    let threads = (nr_cpus / 2).clamp(2, 8);
 
     for (r_idx, r_name) in [
         (0usize, "IDLE/LIGHT"),
@@ -803,6 +844,11 @@ pub fn run_silicon_trainer(
         let trainer = &mut bank.trainers[r_idx];
         let total_evals = (gens_per_regime.max(1) as usize) * trainer.lambda();
         let mut init_loss = f64::INFINITY;
+        let mut best_w_rep = 0.0;
+        let mut best_c3_rep = 0.0;
+        let mut best_cl_rep = 0.0;
+        let mut best_p99_rep = 0.0;
+        let mut best_edp_rep: Option<f64> = None;
 
         for step in 0..total_evals {
             let cand = trainer.current_candidate();
@@ -810,43 +856,85 @@ pub fn run_silicon_trainer(
             let _ = tel.sample_fast();
             let _ = sched.read_stats_delta();
 
+            let wt0 = Instant::now();
             // Run representative silicon probe for this exact regime
-            match r_idx {
-                0 => {
-                    let _ = run_ipc_pingpong(eval_dur);
-                }
+            let user_p99 = match r_idx {
+                0 => run_ipc_pingpong(eval_dur),
                 1 => {
-                    let _ = run_interactive_probe(eval_dur, 3);
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let mut bg = Vec::new();
+                    for t in 0..threads.min(4) {
+                        let s = stop.clone();
+                        bg.push(thread::spawn(move || {
+                            let mut acc = 0x1234_5678u64.wrapping_add(t as u64);
+                            while !s.load(Ordering::Relaxed) {
+                                for _ in 0..50_000 {
+                                    acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                }
+                                black_box(acc);
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                        }));
+                    }
+                    let p99 = run_interactive_probe(eval_dur, 2);
+                    stop.store(true, Ordering::Relaxed);
+                    for h in bg {
+                        let _ = h.join();
+                    }
+                    p99
                 }
                 _ => {
-                    run_fixed_compute(threads, 140_000_000);
+                    run_fixed_compute(threads, 160_000_000);
+                    0.0
                 }
-            }
+            };
+            let wall_secs = wt0.elapsed().as_secs_f64().max(0.05);
 
             let hw = tel.sample_fast();
             let ks = sched.read_stats_delta();
             let watts = hw.primary_watts.unwrap_or(5.0);
+            let joules = watts * wall_secs;
+            let edp = if r_idx == 2 {
+                Some(joules * wall_secs)
+            } else {
+                None
+            };
+            let eff_p99 = if user_p99 > 0.0 {
+                user_p99.max(ks.p99_lat_us)
+            } else {
+                ks.p99_lat_us
+            };
             let m = EvalMetrics {
                 avg_watts: watts,
-                p99_lat_us: ks.p99_lat_us,
+                p99_lat_us: eff_p99,
                 guard_trips: ks.lat_guard_trips,
                 c3_pct: hw.deepest_cstate_pct,
                 active_util_frac: hw.c0_active_pct / 100.0,
+                edp_score: edp,
             };
             let (loss, _) = trainer.compute_loss(m);
             if step == 0 {
                 init_loss = loss;
             }
+            if loss <= trainer.best_loss || step == 0 {
+                best_w_rep = watts;
+                best_c3_rep = hw.deepest_cstate_pct;
+                best_cl_rep = ks.avg_cluster_cap;
+                best_p99_rep = eff_p99;
+                best_edp_rep = edp;
+            }
             let (_, gen_done, _) = trainer.report_and_next(m);
             if gen_done || step + 1 == total_evals {
+                let extra = best_edp_rep
+                    .map(|e| format!("  EDP={e:5.2}"))
+                    .unwrap_or_default();
                 println!(
-                    "  [{r_name}] gen={:<2}  W={:5.2}W  deepC={:4.1}%  cluster={:4.1}CPUs  p99={:4.0}µs  loss={:.2} (prior {:.2} -> best {:.2})",
+                    "  [{r_name}] gen={:<2}  W={:5.2}W  deepC={:4.1}%  cluster={:4.1}CPUs  p99={:4.0}µs{extra}  (prior {:.2} -> best {:.2})",
                     trainer.generation,
-                    watts,
-                    hw.deepest_cstate_pct,
-                    ks.avg_cluster_cap,
-                    ks.p99_lat_us,
-                    loss,
+                    best_w_rep,
+                    best_c3_rep,
+                    best_cl_rep,
+                    best_p99_rep,
                     init_loss,
                     trainer.best_loss,
                 );
@@ -859,7 +947,7 @@ pub fn run_silicon_trainer(
 
     bank.save_to(weights_path)?;
     println!(
-        "\nSaved silicon-calibrated 3-regime weights (12->20->4 Q10) -> {}",
+        "\nSaved silicon-calibrated 3-regime Residual NN weights (16->20->4+skip Q10) -> {}",
         weights_path.display()
     );
     Ok(())

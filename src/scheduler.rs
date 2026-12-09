@@ -59,6 +59,7 @@ pub struct KernelStatsDelta {
     pub parked_saves: u64,
     pub quarantined: u64,
     pub ipc_colocated: u64,
+    pub tick_skips: u64,
     pub nn_inferences: u64,
     pub avg_perf: f64,
     pub avg_slice_ms: f64,
@@ -138,6 +139,7 @@ struct AggregatedCpuStats {
     parked_saves: u64,
     quarantined: u64,
     ipc_colocated: u64,
+    tick_skips: u64,
     nn_inferences: u64,
     perf_sum: u64,
     perf_samples: u64,
@@ -191,15 +193,38 @@ impl<'obj> WattdogScheduler<'obj> {
         let mut skel = scx_ops_load!(open_skel, wattdog_ops, uei)
             .context("failed to load/verify wattdog BPF program (need CAP_BPF + CAP_SYS_ADMIN / sudo)")?;
 
-        // 1. Populate full LLC / SMT / physical core / capacity topology map from sysfs
+        // 1. Populate full LLC / SMT / physical core / capacity topology map + efficiency-first
+        //    `pack_order_map` (E-cores & CCD0 first, SMT siblings paired -> P-cores last!).
         let topo = detect_cpu_topology(nr_cpus);
-        for entry in topo.iter().take(WATTDOG_MAX_CPUS as usize) {
+        let limited: Vec<_> = topo.iter().take(WATTDOG_MAX_CPUS as usize).collect();
+        let min_cap = limited.iter().map(|e| e.capacity).min().unwrap_or(1024);
+        let max_cap = limited.iter().map(|e| e.capacity).max().unwrap_or(1024);
+        let has_hybrid_cores = u32::from(min_cap + 128 < max_cap);
+
+        let mut order: Vec<usize> = (0..limited.len()).collect();
+        order.sort_by_key(|&idx| {
+            let e = limited[idx];
+            (e.capacity, e.llc_id, e.core_id, e.cpu)
+        });
+        let mut pack_ranks = vec![0u32; limited.len()];
+        for (rank, &idx) in order.iter().enumerate() {
+            let cpu_id = limited[idx].cpu as i32;
+            pack_ranks[idx] = rank as u32;
+            skel.maps
+                .pack_order_map
+                .update(&(rank as u32).to_ne_bytes(), &cpu_id.to_ne_bytes(), MapFlags::ANY)
+                .context("updating pack_order_map")?;
+        }
+
+        for (idx, entry) in limited.iter().enumerate() {
             let key = (entry.cpu as u32).to_ne_bytes();
             let val = wattdog_cpu_topo {
                 smt_sibling: entry.smt_sibling,
                 llc_id: entry.llc_id,
                 core_id: entry.core_id,
                 capacity: entry.capacity,
+                pack_rank: pack_ranks[idx],
+                pad: 0,
             };
             skel.maps
                 .cpu_topo_map
@@ -234,7 +259,7 @@ impl<'obj> WattdogScheduler<'obj> {
             quarantine_enabled: u32::from(cfg.quarantine_enabled),
             generation: 0,
             nr_cpus: nr_cpus as u32,
-            pad: 0,
+            has_hybrid_cores,
         };
         skel.maps
             .nn_ctrl_map
@@ -392,6 +417,7 @@ impl<'obj> WattdogScheduler<'obj> {
         let parked_saves = cur.parked_saves.saturating_sub(prev.parked_saves);
         let quarantined = cur.quarantined.saturating_sub(prev.quarantined);
         let ipc_colocated = cur.ipc_colocated.saturating_sub(prev.ipc_colocated);
+        let tick_skips = cur.tick_skips.saturating_sub(prev.tick_skips);
         let nn_inferences = cur.nn_inferences.saturating_sub(prev.nn_inferences);
         let perf_sum = cur.perf_sum.saturating_sub(prev.perf_sum);
         let perf_samples = cur.perf_samples.saturating_sub(prev.perf_samples);
@@ -467,6 +493,7 @@ impl<'obj> WattdogScheduler<'obj> {
             parked_saves,
             quarantined,
             ipc_colocated,
+            tick_skips,
             nn_inferences,
             avg_perf,
             avg_slice_ms,
@@ -588,6 +615,7 @@ impl<'obj> WattdogScheduler<'obj> {
                 agg.parked_saves += st.parked_saves;
                 agg.quarantined += st.quarantined;
                 agg.ipc_colocated += st.ipc_colocated;
+                agg.tick_skips += st.tick_skips;
                 agg.nn_inferences += st.nn_inferences;
                 agg.perf_sum += st.perf_sum;
                 agg.perf_samples += st.perf_samples;
