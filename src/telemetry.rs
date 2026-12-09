@@ -110,10 +110,16 @@ pub struct HardwareSnapshot {
     pub hwmon: HwmonTelemetry,
     pub primary_watts: Option<f64>,
     pub primary_source: String,
+    /// True whole-system power draw in Watts (from BAT0 when discharging).
+    pub system_watts: Option<f64>,
+    /// Non-CPU platform/display/RAM/radio overhead (`system_watts - cpu_watts`) when both exist.
+    pub platform_watts: Option<f64>,
     /// Projected battery runtime in hours at current draw (exact when discharging,
     /// estimated whole-system runtime from battery capacity + current CPU/SoC draw on AC).
     pub projected_hours: Option<f64>,
     pub on_battery: bool,
+    pub backlight_pct: Option<f64>,
+    pub wifi_power_save: Option<bool>,
     pub cstates: Vec<CStateResidency>,
     pub c0_active_pct: f64,
     pub deepest_cstate_pct: f64,
@@ -202,6 +208,12 @@ impl TelemetryReader {
         let cpuidle_governor = read_trimmed("/sys/devices/system/cpu/cpuidle/current_governor")
             .unwrap_or_else(|| "unknown".into());
         let abm_level = read_abm_level();
+        let backlight_pct = read_backlight_pct();
+        let wifi_power_save = if include_procs {
+            read_wifi_ps_cached()
+        } else {
+            None
+        };
         let platform_profile = read_trimmed("/sys/firmware/acpi/platform_profile");
         let top_procs = if include_procs {
             self.sample_top_procs(12)
@@ -248,16 +260,31 @@ impl TelemetryReader {
             (None, "unavailable (run with sudo for RAPL)".to_string())
         };
 
+        // Whole-system draw from battery discharge sensor (captures display, Wi-Fi, RAM, NVMe, CPU)
+        let system_watts = if on_battery {
+            battery
+                .as_ref()
+                .and_then(|b| b.power_w)
+                .filter(|&w| w > 0.2)
+        } else {
+            None
+        };
+        let cpu_watts = rapl.package_w.or(hwmon.soc_power_w);
+        let platform_watts = match (system_watts, cpu_watts) {
+            (Some(sys), Some(cpu)) => Some((sys - cpu).max(0.0)),
+            _ => None,
+        };
+
         // Projected battery runtime:
         // - Discharging: exact `energy_now_wh / bat_power_w` (whole-system sensor)
-        // - On AC: estimate whole-system draw (~primary_watts + 2.2W display/chassis baseline)
+        // - On AC: estimate whole-system draw (~primary_watts + 3.2W display/chassis baseline)
         let projected_hours = battery.as_ref().and_then(|b| {
             if let Some(rem) = b.remaining_hours {
                 return Some(rem);
             }
             let wh = b.energy_now_wh.or(b.energy_full_wh)?;
             let w = primary_watts?;
-            let est_sys_w = (w + 2.2).max(1.5);
+            let est_sys_w = (w + 3.2).max(2.0);
             Some((wh / est_sys_w).clamp(0.1, 48.0))
         });
 
@@ -267,8 +294,12 @@ impl TelemetryReader {
             hwmon,
             primary_watts,
             primary_source,
+            system_watts,
+            platform_watts,
             projected_hours,
             on_battery,
+            backlight_pct,
+            wifi_power_save,
             cstates,
             c0_active_pct,
             deepest_cstate_pct,
@@ -805,6 +836,45 @@ fn read_abm_level() -> Option<u8> {
                     if let Ok(lvl) = v.parse::<u8>() {
                         return Some(lvl);
                     }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_backlight_pct() -> Option<f64> {
+    let entries = fs::read_dir("/sys/class/backlight").ok()?;
+    for e in entries.flatten() {
+        let p = e.path();
+        let cur = read_u64(&p.join("actual_brightness")).or_else(|| read_u64(&p.join("brightness")));
+        let max = read_u64(&p.join("max_brightness"));
+        if let (Some(c), Some(m)) = (cur, max) {
+            if m > 0 {
+                return Some((c as f64 / m as f64 * 100.0).clamp(0.0, 100.0));
+            }
+        }
+    }
+    None
+}
+
+fn read_wifi_ps_cached() -> Option<bool> {
+    let entries = fs::read_dir("/sys/class/net").ok()?;
+    for e in entries.flatten() {
+        if !e.path().join("wireless").exists() {
+            continue;
+        }
+        let iface = e.file_name().to_string_lossy().to_string();
+        if let Ok(out) = std::process::Command::new("iw")
+            .args(["dev", &iface, "get", "power_save"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if text.to_lowercase().contains("power save: on") {
+                    return Some(true);
+                } else if text.to_lowercase().contains("power save: off") {
+                    return Some(false);
                 }
             }
         }

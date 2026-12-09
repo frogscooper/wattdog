@@ -320,7 +320,32 @@ fn main() -> Result<()> {
                 hw.platform_profile.as_deref().unwrap_or("n/a"),
                 abm_s
             );
-            if let Some(w) = hw.primary_watts {
+            if let Some(sys_w) = hw.system_watts {
+                let rem_s = hw
+                    .projected_hours
+                    .map(|h| format!(" ──► {h:.1}h remaining"))
+                    .unwrap_or_default();
+                println!("Whole System (BAT0): {:.2} W{rem_s}", sys_w);
+                if let Some(cpu_w) = hw.primary_watts {
+                    let cpu_pct = (cpu_w / sys_w * 100.0).clamp(0.0, 100.0);
+                    println!("  ├─ CPU / SoC ({}): {:.2} W ({:.0}%)", hw.primary_source, cpu_w, cpu_pct);
+                }
+                if let Some(plat_w) = hw.platform_watts {
+                    let plat_pct = (plat_w / sys_w * 100.0).clamp(0.0, 100.0);
+                    let bl_s = hw
+                        .backlight_pct
+                        .map(|b| format!("Backlight {b:.0}%"))
+                        .unwrap_or_else(|| "Backlight n/a".into());
+                    let wifi_s = hw
+                        .wifi_power_save
+                        .map(|on| format!("Wi-Fi PS {}", if on { "on" } else { "off" }))
+                        .unwrap_or_else(|| "Wi-Fi n/a".into());
+                    println!(
+                        "  └─ Display / Radio / Platform: {:.2} W ({:.0}%)  [{bl_s} · ABM {abm_s} · {wifi_s}]",
+                        plat_w, plat_pct
+                    );
+                }
+            } else if let Some(w) = hw.primary_watts {
                 let proj = hw
                     .projected_hours
                     .map(|h| format!(" · projected ~{h:.1}h battery life"))
@@ -622,6 +647,8 @@ fn run_optimize_verify(snap: &std::path::Path, mode: OptimizeMode) -> Result<()>
     let t0 = Instant::now();
     let mut base_sum = 0.0;
     let mut base_n = 0;
+    let mut base_sys_sum = 0.0;
+    let mut base_sys_n = 0;
     let mut last_hw = tel.sample_fast();
     while t0.elapsed() < Duration::from_secs(3) {
         thread::sleep(Duration::from_millis(500));
@@ -630,19 +657,31 @@ fn run_optimize_verify(snap: &std::path::Path, mode: OptimizeMode) -> Result<()>
             base_sum += w;
             base_n += 1;
         }
+        if let Some(sw) = last_hw.system_watts {
+            base_sys_sum += sw;
+            base_sys_n += 1;
+        }
     }
     let base_w = if base_n > 0 {
         base_sum / base_n as f64
     } else {
         0.0
     };
+    let base_sys_w = if base_sys_n > 0 {
+        Some(base_sys_sum / base_sys_n as f64)
+    } else {
+        None
+    };
     let cap_wh = last_hw
         .battery
         .as_ref()
-        .and_then(|b| b.energy_full_wh)
+        .and_then(|b| b.energy_now_wh.or(b.energy_full_wh))
         .unwrap_or(50.0);
 
-    println!("[2/3] Applying safe {mode_name} hardware tweaks (snapshot -> {})...", snap.display());
+    println!(
+        "[2/3] Applying safe {mode_name} hardware tweaks (snapshot -> {})...",
+        snap.display()
+    );
     let (applied, notes) = apply_safe_tweaks_for_mode(snap, mode)?;
     println!("      Applied {applied} hardware/radio tweaks (HID devices protected).");
     for note in notes {
@@ -650,11 +689,13 @@ fn run_optimize_verify(snap: &std::path::Path, mode: OptimizeMode) -> Result<()>
     }
 
     println!("[3/3] Settling & measuring post-optimization power (3.5s)...");
-    thread::sleep(Duration::from_millis(1000));
+    thread::sleep(Duration::from_millis(1200));
     let _ = tel.sample_fast();
     let t1 = Instant::now();
     let mut after_sum = 0.0;
     let mut after_n = 0;
+    let mut after_sys_sum = 0.0;
+    let mut after_sys_n = 0;
     while t1.elapsed() < Duration::from_secs(3) {
         thread::sleep(Duration::from_millis(500));
         let hw = tel.sample_fast();
@@ -662,31 +703,51 @@ fn run_optimize_verify(snap: &std::path::Path, mode: OptimizeMode) -> Result<()>
             after_sum += w;
             after_n += 1;
         }
+        if let Some(sw) = hw.system_watts {
+            after_sys_sum += sw;
+            after_sys_n += 1;
+        }
     }
     let after_w = if after_n > 0 {
         after_sum / after_n as f64
     } else {
         0.0
     };
+    let after_sys_w = if after_sys_n > 0 {
+        Some(after_sys_sum / after_sys_n as f64)
+    } else {
+        None
+    };
 
-    let base_hrs = if base_w > 0.1 {
-        cap_wh / (base_w + 2.2)
-    } else {
-        0.0
-    };
-    let after_hrs = if after_w > 0.1 {
-        cap_wh / (after_w + 2.2)
-    } else {
-        0.0
-    };
     let pct = if base_w > 0.1 {
         ((after_w - base_w) / base_w) * 100.0
     } else {
         0.0
     };
+    println!(
+        "\nCPU/SoC Power Delta:       {base_w:.2} W -> {after_w:.2} W ({:+.2} W / {pct:+.1}%)",
+        after_w - base_w
+    );
 
-    println!("\nMeasured Power Delta:      {base_w:.2} W -> {after_w:.2} W ({:+.2} W / {pct:+.1}%)", after_w - base_w);
-    if base_hrs > 0.0 && after_hrs > 0.0 {
+    if let (Some(bs), Some(asw)) = (base_sys_w, after_sys_w) {
+        let sys_pct = if bs > 0.1 {
+            ((asw - bs) / bs) * 100.0
+        } else {
+            0.0
+        };
+        let b_hrs = cap_wh / bs.max(0.5);
+        let a_hrs = cap_wh / asw.max(0.5);
+        println!(
+            "Whole-System BAT0 Delta:   {bs:.2} W -> {asw:.2} W ({:+.2} W / {sys_pct:+.1}%)",
+            asw - bs
+        );
+        println!(
+            "Actual Battery Runtime:    {b_hrs:.1} hrs -> {a_hrs:.1} hrs ({:+.1} hrs on {cap_wh:.1} Wh available)",
+            a_hrs - b_hrs
+        );
+    } else if base_w > 0.1 && after_w > 0.1 {
+        let base_hrs = cap_wh / (base_w + 3.2);
+        let after_hrs = cap_wh / (after_w + 3.2);
         println!(
             "Projected Battery Runtime: ~{base_hrs:.1} hrs -> ~{after_hrs:.1} hrs ({:+.1} hrs on {cap_wh:.1} Wh pack)",
             after_hrs - base_hrs
@@ -728,7 +789,14 @@ fn run_headless_scheduler(
     let mut open_obj = MaybeUninit::<OpenObject>::uninit();
     let mut sched = WattdogScheduler::attach(&mut open_obj, nr_cpus, &initial_weights, &cfg)?;
     let mut dvfs = DynamicDvfsController::new(true, restore_dvfs_on_exit);
-    dvfs.update(profile, probe.on_battery, 256.0, probe.c0_active_pct, 0);
+    dvfs.update(
+        profile,
+        probe.on_battery,
+        probe.battery.as_ref().map(|b| b.capacity_pct),
+        256.0,
+        probe.c0_active_pct,
+        0,
+    );
 
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
@@ -767,6 +835,7 @@ fn run_headless_scheduler(
         dvfs.update(
             profile,
             hw.on_battery,
+            hw.battery.as_ref().map(|b| b.capacity_pct),
             ks.avg_perf,
             hw.c0_active_pct,
             ks.lat_guard_trips,
@@ -793,8 +862,12 @@ fn run_headless_scheduler(
             .boost_on
             .map(|b| if b { "ON " } else { "OFF" })
             .unwrap_or("n/a");
+        let sys_s = hw
+            .system_watts
+            .map(|sw| format!(" sys={sw:4.1}W"))
+            .unwrap_or_default();
         println!(
-            "gen={:<3} W={:5.2} ({}) ΔW={:+5.2} deepC={:4.1}% perf={:4.0} pack={:4.1}% park={:<4} boost={} p99={:5.0}µs guard={}",
+            "gen={:<3} cpu={:4.2}W{sys_s} ({}) ΔW={:+5.2} deepC={:4.1}% perf={:4.0} pack={:4.1}% park={:<4} boost={} p99={:5.0}µs guard={}",
             cma.generation,
             watts,
             hrs_s,

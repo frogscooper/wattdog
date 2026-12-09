@@ -170,7 +170,14 @@ pub fn run_tui(
 
     let mut dvfs = DynamicDvfsController::new(nn_attached, true);
     if nn_attached {
-        dvfs.update(opts.profile, hw.on_battery, 256.0, hw.c0_active_pct, 0);
+        dvfs.update(
+            opts.profile,
+            hw.on_battery,
+            hw.battery.as_ref().map(|b| b.capacity_pct),
+            256.0,
+            hw.c0_active_pct,
+            0,
+        );
     }
 
     let (_, _, eff_budget, _, _) = opts.profile.bounds(opts.lat_budget_us);
@@ -633,6 +640,7 @@ fn push_live_ctrl(
         dvfs.update(
             state.profile,
             state.hw.on_battery,
+            state.hw.battery.as_ref().map(|b| b.capacity_pct),
             state.kstats.avg_perf,
             state.hw.c0_active_pct,
             state.kstats.lat_guard_trips,
@@ -727,11 +735,17 @@ fn draw_header(f: &mut Frame, area: Rect, s: &AppState) {
             .add_modifier(Modifier::BOLD),
     );
 
-    let watt_str = s
-        .hw
-        .primary_watts
-        .map(|w| format!("{w:.2}W ({})", s.hw.primary_source))
-        .unwrap_or_else(|| "n/a".into());
+    let watt_str = if let Some(sys_w) = s.hw.system_watts {
+        if let Some(cpu_w) = s.hw.primary_watts {
+            format!("SYS {sys_w:.1}W (CPU {cpu_w:.1}W)")
+        } else {
+            format!("SYS {sys_w:.2}W")
+        }
+    } else {
+        s.hw.primary_watts
+            .map(|w| format!("{w:.2}W ({})", s.hw.primary_source))
+            .unwrap_or_else(|| "n/a".into())
+    };
     let temp_str = s
         .hw
         .hwmon
@@ -901,10 +915,23 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
         .abm_level
         .map(|l| format!("L{l}"))
         .unwrap_or_else(|| "—".into());
+    let bl_s = s
+        .hw
+        .backlight_pct
+        .map(|b| format!("{b:.0}%"))
+        .unwrap_or_else(|| "—".into());
+    let power_line = if let Some(sys_w) = s.hw.system_watts {
+        let plat_s = s
+            .hw
+            .platform_watts
+            .map(|p| format!("{p:.2}W"))
+            .unwrap_or_else(|| "—".into());
+        format!("SYS(BAT0): {sys_w:.2}W  CPU(RAPL): {pkg}  Disp/Plat: {plat_s}  BL: {bl_s}")
+    } else {
+        format!("RAPL Pkg: {pkg}  Core: {core}  SoC: {soc}  Bat: {bat_w}  BL: {bl_s}")
+    };
     let pinfo = Paragraph::new(vec![
-        Line::from(format!(
-            "RAPL Pkg: {pkg}  Core: {core}  SoC: {soc}  Bat: {bat_w}"
-        )),
+        Line::from(power_line),
         Line::from(format!(
             "Clocks: {:.0} MHz  Gov: {}  EPP: {}  Boost: {boost_s}  C0: {:.1}%",
             s.hw.avg_freq_mhz, s.hw.governor, s.hw.epp, s.hw.c0_active_pct

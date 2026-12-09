@@ -718,8 +718,19 @@ fn apply_one_internal(tw: &HardwareTweak, snapshot: &mut TweakSnapshot) -> Resul
     }
 
     let key = tw.path.to_string_lossy().to_string();
-    snapshot.values.entry(key).or_insert(tw.current.clone());
-    fs::write(&tw.path, format!("{}\n", tw.target)).map_err(|e| format!("{}: {e}", tw.id))
+    match fs::write(&tw.path, format!("{}\n", tw.target)) {
+        Ok(()) => {
+            snapshot.values.entry(key).or_insert(tw.current.clone());
+            Ok(())
+        }
+        Err(e) => {
+            if tw.id == "pcie-aspm" && e.raw_os_error() == Some(libc::EPERM) {
+                Err("pcie-aspm: BIOS-locked at runtime (unlock at boot via kernel cmdline `pcie_aspm.policy=powersupersave`)".into())
+            } else {
+                Err(format!("{}: {e}", tw.id))
+            }
+        }
+    }
 }
 
 fn write_all_cpus_cpufreq(

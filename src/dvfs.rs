@@ -35,6 +35,7 @@ pub struct DynamicDvfsController {
     last_platform: String,
     last_abm: Option<u8>,
     last_dpm: String,
+    last_battery_state: Option<bool>,
     calm_streak: u8,
     pub status: DynamicDvfsStatus,
 }
@@ -73,6 +74,7 @@ impl DynamicDvfsController {
             last_platform: String::new(),
             last_abm: None,
             last_dpm: String::new(),
+            last_battery_state: None,
             calm_streak: 0,
             status: DynamicDvfsStatus {
                 active: enabled,
@@ -119,17 +121,32 @@ impl DynamicDvfsController {
     }
 
     /// Closed-loop update driven by the in-kernel NN's `avg_perf` (0..1024), CPU active %,
-    /// latency guardrail trips, AC/Battery state, and active `PowerProfile`.
+    /// latency guardrail trips, AC/Battery state, battery %, and active `PowerProfile`.
+    /// Automatically adapts on live AC <-> Battery transitions and activates ultra-Endurance
+    /// reserve mode (ABM level 4) when battery drops below 25%.
     pub fn update(
         &mut self,
         profile: PowerProfile,
         on_battery: bool,
+        battery_pct: Option<u32>,
         nn_avg_perf: f64,
         c0_active_pct: f64,
         guard_trips: u64,
     ) {
         if !self.enabled {
             return;
+        }
+
+        // Detect live AC <-> Battery transition for one-shot kernel/idle knobs
+        if self.last_battery_state != Some(on_battery) {
+            self.last_battery_state = Some(on_battery);
+            if on_battery || profile == PowerProfile::Endurance {
+                let _ = self.write_tracked(
+                    Path::new("/sys/devices/system/cpu/cpuidle/current_governor"),
+                    "teo",
+                );
+                let _ = self.write_tracked(Path::new("/proc/sys/vm/laptop_mode"), "5");
+            }
         }
 
         let effective = match profile {
@@ -143,6 +160,7 @@ impl DynamicDvfsController {
             other => other,
         };
 
+        let low_battery_reserve = on_battery && battery_pct.map(|p| p <= 25).unwrap_or(false);
         let high_demand = nn_avg_perf > 760.0 || c0_active_pct > 55.0 || guard_trips > 0;
         let med_demand = nn_avg_perf > 420.0 || c0_active_pct > 25.0;
 
@@ -152,23 +170,21 @@ impl DynamicDvfsController {
             self.calm_streak = self.calm_streak.saturating_add(1);
         }
 
-        // Hysteresis: ramp UP immediately on burst; only step boost/EPP down after 3 calm ticks (~1.5s)
         let sustained_calm = self.calm_streak >= 3;
 
         let (desired_epp, desired_boost, desired_platform, desired_abm, desired_dpm) =
             match effective {
                 PowerProfile::Endurance => {
-                    // Maximum battery hours: boost stays OFF unless guardrail trips, EPP=power, low-power EC, ABM=3
-                    let epp = if guard_trips > 0 || c0_active_pct > 75.0 {
+                    let epp = if !low_battery_reserve && (guard_trips > 0 || c0_active_pct > 75.0) {
                         "balance_power"
                     } else {
                         "power"
                     };
-                    let boost = guard_trips > 2;
-                    (epp, boost, "low-power", Some(3u8), "battery")
+                    let boost = !low_battery_reserve && guard_trips > 2;
+                    let abm = if low_battery_reserve { 4u8 } else { 3u8 };
+                    (epp, boost, "low-power", Some(abm), "battery")
                 }
                 PowerProfile::Eco => {
-                    // Deep savings with instant burst unlock for heavy compiles
                     let epp = if high_demand {
                         "balance_performance"
                     } else if med_demand {
@@ -176,14 +192,15 @@ impl DynamicDvfsController {
                     } else {
                         "power"
                     };
-                    let boost = if high_demand {
+                    let boost = if high_demand && !low_battery_reserve {
                         true
                     } else if sustained_calm {
                         false
                     } else {
                         self.last_boost.unwrap_or(false)
                     };
-                    (epp, boost, "low-power", Some(2u8), "battery")
+                    let abm = if low_battery_reserve { 4u8 } else { 2u8 };
+                    (epp, boost, "low-power", Some(abm), "battery")
                 }
                 PowerProfile::Balanced | PowerProfile::Auto => {
                     let epp = if high_demand {

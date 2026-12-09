@@ -26,6 +26,7 @@ pub struct WorkloadResult {
     pub name: String,
     pub wall_secs: f64,
     pub avg_watts: f64,
+    pub sys_watts: Option<f64>,
     pub joules: f64,
     pub edp: f64,
     pub c3_pct: f64,
@@ -127,7 +128,14 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
         let mut sched =
             WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
         let mut dvfs = DynamicDvfsController::new(true, true);
-        dvfs.update(opts.profile, probe_hw.on_battery, 320.0, probe_hw.c0_active_pct, 0);
+        dvfs.update(
+            opts.profile,
+            probe_hw.on_battery,
+            probe_hw.battery.as_ref().map(|b| b.capacity_pct),
+            320.0,
+            probe_hw.c0_active_pct,
+            0,
+        );
         let mut cma = OnlineCmaEs::new(trained_weights.clone(), lg as f64, 0x5741_5454);
         let _ = sched.hot_swap_weights(&cma.current_candidate(), 0);
         let _ = sched.read_stats_delta();
@@ -151,6 +159,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             dvfs.update(
                 opts.profile,
                 hw.on_battery,
+                hw.battery.as_ref().map(|b| b.capacity_pct),
                 ks.avg_perf,
                 hw.c0_active_pct,
                 ks.lat_guard_trips,
@@ -212,7 +221,14 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             let mut sched =
                 WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
             let mut dvfs = DynamicDvfsController::new(true, true);
-            dvfs.update(opts.profile, probe_hw.on_battery, 256.0, 10.0, 0);
+            dvfs.update(
+                opts.profile,
+                probe_hw.on_battery,
+                probe_hw.battery.as_ref().map(|b| b.capacity_pct),
+                256.0,
+                10.0,
+                0,
+            );
             let _ = sched.read_stats_delta();
             let res = run_suite(tel, opts.duration_secs, nr_cpus, !opts.json);
             let ks = sched.read_stats_delta();
@@ -295,6 +311,12 @@ fn average_rounds(rounds: &[Vec<WorkloadResult>]) -> Vec<WorkloadResult> {
         let name = rounds[0][i].name.clone();
         let wall_secs = rounds.iter().map(|r| r[i].wall_secs).sum::<f64>() / n;
         let avg_watts = rounds.iter().map(|r| r[i].avg_watts).sum::<f64>() / n;
+        let sys_vals: Vec<f64> = rounds.iter().filter_map(|r| r[i].sys_watts).collect();
+        let sys_watts = if sys_vals.is_empty() {
+            None
+        } else {
+            Some(sys_vals.iter().sum::<f64>() / sys_vals.len() as f64)
+        };
         let joules = rounds.iter().map(|r| r[i].joules).sum::<f64>() / n;
         let edp = rounds.iter().map(|r| r[i].edp).sum::<f64>() / n;
         let c3_pct = rounds.iter().map(|r| r[i].c3_pct).sum::<f64>() / n;
@@ -303,6 +325,7 @@ fn average_rounds(rounds: &[Vec<WorkloadResult>]) -> Vec<WorkloadResult> {
             name,
             wall_secs,
             avg_watts,
+            sys_watts,
             joules,
             edp,
             c3_pct,
@@ -384,11 +407,15 @@ fn measure_workload<F: FnOnce() -> f64>(
     let wall_secs = t0.elapsed().as_secs_f64().max(0.05);
     let hw = tel.sample_fast();
     let avg_watts = hw.primary_watts.unwrap_or(0.0);
+    let sys_watts = hw.system_watts;
     let joules = avg_watts * wall_secs;
     let edp = joules * wall_secs;
     if verbose {
+        let sys_s = sys_watts
+            .map(|sw| format!(" sys={sw:5.2}W"))
+            .unwrap_or_default();
         println!(
-            "  - {:18} wall={:5.2}s  avg={:5.2}W  energy={:6.2}J  EDP={:6.1}  deep-C={:5.1}%  p99={:6.0}us",
+            "  - {:18} wall={:5.2}s  avg={:5.2}W{sys_s}  energy={:6.2}J  EDP={:6.1}  deep-C={:5.1}%  p99={:6.0}us",
             name, wall_secs, avg_watts, joules, edp, hw.deepest_cstate_pct, p99_us
         );
     }
@@ -396,6 +423,7 @@ fn measure_workload<F: FnOnce() -> f64>(
         name: name.to_string(),
         wall_secs,
         avg_watts,
+        sys_watts,
         joules,
         edp,
         c3_pct: hw.deepest_cstate_pct,
