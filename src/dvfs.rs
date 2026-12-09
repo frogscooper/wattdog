@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::nn::PowerProfile;
 use crate::telemetry::read_trimmed;
@@ -17,19 +18,31 @@ use crate::telemetry::read_trimmed;
 #[allow(dead_code)]
 pub struct DynamicDvfsStatus {
     pub active: bool,
+    pub guided_in_kernel: bool,
     pub epp: String,
     pub boost_on: Option<bool>,
     pub platform_profile: Option<String>,
     pub abm_level: Option<u8>,
+    pub hz_downshifted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DisplayHzRestore {
+    backend: &'static str,
+    output: String,
+    original_mode: String,
 }
 
 pub struct DynamicDvfsController {
     enabled: bool,
+    guided_dvfs: bool,
+    auto_hz: bool,
     restore_on_drop: bool,
     originals: BTreeMap<PathBuf, String>,
     cpu_dirs: Vec<PathBuf>,
     abm_paths: Vec<PathBuf>,
     gpu_dpm_paths: Vec<PathBuf>,
+    hz_restore: Option<DisplayHzRestore>,
     last_epp: String,
     last_boost: Option<bool>,
     last_platform: String,
@@ -42,8 +55,20 @@ pub struct DynamicDvfsController {
 
 impl DynamicDvfsController {
     /// Initialize controller, discover controllable hardware knobs, and snapshot originals.
-    /// If `restore_on_drop` is true, all touched sysfs knobs are restored when dropped.
+    /// - `guided_dvfs`: opt-in true microsecond in-kernel `scx_bpf_cpuperf_set()` via
+    ///   `amd_pstate=guided` / `intel_pstate=passive` + `schedutil` (cleanly restored on drop).
+    /// - `auto_hz`: automatically downshift >60Hz laptop panels to 60Hz when on battery
+    ///   (clean no-op on 60Hz-only displays; vendor/compositor agnostic).
     pub fn new(enabled: bool, restore_on_drop: bool) -> Self {
+        Self::with_options(enabled, restore_on_drop, false, true)
+    }
+
+    pub fn with_options(
+        enabled: bool,
+        restore_on_drop: bool,
+        guided_dvfs: bool,
+        auto_hz: bool,
+    ) -> Self {
         let mut cpu_dirs = Vec::new();
         if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
             let mut dirs: Vec<PathBuf> = entries
@@ -64,11 +89,14 @@ impl DynamicDvfsController {
 
         let mut ctrl = Self {
             enabled,
+            guided_dvfs,
+            auto_hz,
             restore_on_drop,
             originals: BTreeMap::new(),
             cpu_dirs,
             abm_paths,
             gpu_dpm_paths,
+            hz_restore: None,
             last_epp: String::new(),
             last_boost: None,
             last_platform: String::new(),
@@ -83,23 +111,64 @@ impl DynamicDvfsController {
         };
 
         if enabled {
+            if guided_dvfs {
+                ctrl.status.guided_in_kernel = ctrl.enable_guided_schedutil();
+            }
             ctrl.unlock_dynamic_cpufreq();
         }
         ctrl
     }
 
-    /// Ensure `scaling_governor=powersave` and `scaling_min_freq=cpuinfo_min_freq` so
-    /// hardware EPP and low-clock idle states actually take effect.
-    fn unlock_dynamic_cpufreq(&mut self) {
-        let cur_gov = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-            .unwrap_or_default();
+    /// Opt-in vendor-agnostic direct microsecond in-kernel DVFS (`scx_bpf_cpuperf_set()`):
+    /// switches AMD (`amd_pstate=guided`) or Intel (`intel_pstate=passive`) + `schedutil`.
+    fn enable_guided_schedutil(&mut self) -> bool {
+        let amd_st = Path::new("/sys/devices/system/cpu/amd_pstate/status");
+        let intel_st = Path::new("/sys/devices/system/cpu/intel_pstate/status");
+
+        if amd_st.exists() {
+            if let Some(cur) = read_trimmed(amd_st.to_string_lossy().as_ref()) {
+                if cur != "guided" && self.write_tracked(amd_st, "guided").is_err() {
+                    return false;
+                }
+            }
+        } else if intel_st.exists() {
+            if let Some(cur) = read_trimmed(intel_st.to_string_lossy().as_ref()) {
+                if cur != "passive" && self.write_tracked(intel_st, "passive").is_err() {
+                    return false;
+                }
+            }
+        }
+
         let avail =
             read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors")
                 .unwrap_or_default();
-        if cur_gov == "performance" && avail.split_whitespace().any(|g| g == "powersave") {
+        if avail.split_whitespace().any(|g| g == "schedutil") {
+            let mut ok = false;
             for cpu in self.cpu_dirs.clone() {
                 let p = cpu.join("cpufreq/scaling_governor");
-                let _ = self.write_tracked(&p, "powersave");
+                if self.write_tracked(&p, "schedutil").is_ok() {
+                    ok = true;
+                }
+            }
+            return ok;
+        }
+        false
+    }
+
+    /// Ensure `scaling_governor=powersave` (unless guided `schedutil` is active) and
+    /// `scaling_min_freq=cpuinfo_min_freq` so low-clock idle states actually take effect.
+    fn unlock_dynamic_cpufreq(&mut self) {
+        if !self.status.guided_in_kernel {
+            let cur_gov = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+                .unwrap_or_default();
+            let avail =
+                read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors")
+                    .unwrap_or_default();
+            if cur_gov == "performance" && avail.split_whitespace().any(|g| g == "powersave") {
+                for cpu in self.cpu_dirs.clone() {
+                    let p = cpu.join("cpufreq/scaling_governor");
+                    let _ = self.write_tracked(&p, "powersave");
+                }
             }
         }
 
@@ -137,7 +206,7 @@ impl DynamicDvfsController {
             return;
         }
 
-        // Detect live AC <-> Battery transition for one-shot kernel/idle knobs
+        // Detect live AC <-> Battery transition for one-shot kernel/idle & refresh-rate knobs
         if self.last_battery_state != Some(on_battery) {
             self.last_battery_state = Some(on_battery);
             if on_battery || profile == PowerProfile::Endurance {
@@ -146,6 +215,11 @@ impl DynamicDvfsController {
                     "teo",
                 );
                 let _ = self.write_tracked(Path::new("/proc/sys/vm/laptop_mode"), "5");
+                if self.auto_hz && self.hz_restore.is_none() {
+                    self.hz_restore = try_downshift_internal_panel_60hz();
+                }
+            } else if let Some(rest) = self.hz_restore.take() {
+                restore_panel_hz(&rest);
             }
         }
 
@@ -253,6 +327,7 @@ impl DynamicDvfsController {
 
         self.status = DynamicDvfsStatus {
             active: true,
+            guided_in_kernel: self.status.guided_in_kernel,
             epp: self.last_epp.clone(),
             boost_on: self.last_boost,
             platform_profile: if self.last_platform.is_empty() {
@@ -261,6 +336,7 @@ impl DynamicDvfsController {
                 Some(self.last_platform.clone())
             },
             abm_level: self.last_abm,
+            hz_downshifted: self.hz_restore.is_some(),
         };
     }
 
@@ -348,25 +424,168 @@ impl DynamicDvfsController {
 
 impl Drop for DynamicDvfsController {
     fn drop(&mut self) {
-        if !self.enabled || !self.restore_on_drop || self.originals.is_empty() {
+        if !self.enabled || !self.restore_on_drop {
             return;
         }
-        // Restore scaling_governor first so EPP restores cleanly if returning to `performance`
+        if let Some(rest) = self.hz_restore.take() {
+            restore_panel_hz(&rest);
+        }
+        if self.originals.is_empty() {
+            return;
+        }
+        // Restore pstate driver status first, then scaling_governor, then EPP & other knobs
         let mut ordered: Vec<(PathBuf, String)> = self
             .originals
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         ordered.sort_by_key(|(k, _)| {
-            if k.to_string_lossy().contains("scaling_governor") {
+            let s = k.to_string_lossy();
+            if s.contains("pstate/status") {
                 0
-            } else {
+            } else if s.contains("scaling_governor") {
                 1
+            } else {
+                2
             }
         });
         for (path, val) in ordered {
             let _ = fs::write(&path, format!("{val}\n"));
         }
+        let _ = self.guided_dvfs;
+    }
+}
+
+/// Vendor/compositor-agnostic high-refresh-rate (>60Hz) panel downshift on battery.
+/// Probes DRM sysfs first; completely skips 60Hz-only panels with zero external commands.
+fn try_downshift_internal_panel_60hz() -> Option<DisplayHzRestore> {
+    let mut high_hz_capable = false;
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !name.contains("eDP") {
+                continue;
+            }
+            if let Ok(modes) = fs::read_to_string(p.join("modes")) {
+                // Modes look like `1920x1080` or `2560x1600p165`
+                if modes.lines().count() >= 2 {
+                    high_hz_capable = true;
+                }
+            }
+        }
+    }
+    if !high_hz_capable {
+        return None;
+    }
+
+    // 1. Hyprland (`hyprctl monitors -j`)
+    if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(arr) = val.as_array() {
+                    for mon in arr {
+                        let name = mon.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if !name.starts_with("eDP") {
+                            continue;
+                        }
+                        let hz = mon
+                            .get("refreshRate")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(60.0);
+                        let w = mon.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let h = mon.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let scale = mon.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                        if hz > 65.0 && w > 0 && h > 0 {
+                            let orig = format!("{name},{w}x{h}@{hz:.2},auto,{scale:.2}");
+                            let low = format!("{name},{w}x{h}@60,auto,{scale:.2}");
+                            if Command::new("hyprctl")
+                                .args(["keyword", "monitor", &low])
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false)
+                            {
+                                return Some(DisplayHzRestore {
+                                    backend: "hyprctl",
+                                    output: name.to_string(),
+                                    original_mode: orig,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. wlroots / Sway (`wlr-randr --json`)
+    if let Ok(out) = Command::new("wlr-randr").arg("--json").output() {
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(arr) = val.as_array() {
+                    for mon in arr {
+                        let name = mon.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if !name.starts_with("eDP") {
+                            continue;
+                        }
+                        if let Some(modes) = mon.get("modes").and_then(|v| v.as_array()) {
+                            let cur = modes.iter().find(|m| {
+                                m.get("current").and_then(|v| v.as_bool()).unwrap_or(false)
+                            });
+                            if let Some(cur) = cur {
+                                let w = cur.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let h = cur.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let hz = cur.get("refresh").and_then(|v| v.as_f64()).unwrap_or(60.0);
+                                if hz > 65.0 && w > 0 && h > 0 {
+                                    let has_60 = modes.iter().any(|m| {
+                                        m.get("width").and_then(|v| v.as_u64()) == Some(w)
+                                            && m.get("height").and_then(|v| v.as_u64()) == Some(h)
+                                            && m.get("refresh")
+                                                .and_then(|v| v.as_f64())
+                                                .map(|r| (58.0..=62.0).contains(&r))
+                                                .unwrap_or(false)
+                                    });
+                                    if has_60 {
+                                        let target = format!("{w}x{h}@60Hz");
+                                        let orig = format!("{w}x{h}@{hz:.2}Hz");
+                                        if Command::new("wlr-randr")
+                                            .args(["--output", name, "--mode", &target])
+                                            .status()
+                                            .map(|s| s.success())
+                                            .unwrap_or(false)
+                                        {
+                                            return Some(DisplayHzRestore {
+                                                backend: "wlr-randr",
+                                                output: name.to_string(),
+                                                original_mode: orig,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn restore_panel_hz(rest: &DisplayHzRestore) {
+    match rest.backend {
+        "hyprctl" => {
+            let _ = Command::new("hyprctl")
+                .args(["keyword", "monitor", &rest.original_mode])
+                .status();
+        }
+        "wlr-randr" => {
+            let _ = Command::new("wlr-randr")
+                .args(["--output", &rest.output, "--mode", &rest.original_mode])
+                .status();
+        }
+        _ => {}
     }
 }
 

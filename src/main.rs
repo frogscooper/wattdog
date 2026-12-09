@@ -1,14 +1,16 @@
+mod battery;
 mod bench;
 mod bpf_intf;
 mod bpf_skel;
 mod dvfs;
+mod install;
 mod nn;
 mod optimize;
 mod scheduler;
 mod telemetry;
 mod tui;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use libbpf_rs::OpenObject;
 use serde::Serialize;
@@ -19,10 +21,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::battery::{print_battery_report, set_battery_limit};
 use crate::bench::{run_benchmark, BenchOptions};
 use crate::dvfs::DynamicDvfsController;
+use crate::install::{install_wattdog, uninstall_wattdog};
 use crate::nn::{
-    canonical_scenarios, EvalMetrics, NnWeights, OnlineCmaEs, PowerProfile, HIDDEN_NAMES,
+    canonical_scenarios, EvalMetrics, NnWeights, PowerProfile, RegimeCmaBank, HIDDEN_NAMES,
     NN_HIDDEN, NN_IN, NN_OUT, NN_PARAM_COUNT,
 };
 use crate::optimize::{
@@ -51,6 +55,14 @@ struct Cli {
     /// Power/latency profile (auto adapts to AC/Battery + CPU temperature)
     #[arg(long, global = true, value_enum, default_value_t = PowerProfile::Auto)]
     profile: PowerProfile,
+
+    /// Opt-in direct microsecond in-kernel DVFS (switches amd_pstate=guided / intel_pstate=passive + schedutil; restored on exit)
+    #[arg(long, global = true)]
+    guided_dvfs: bool,
+
+    /// Disable automatic >60Hz -> 60Hz internal display downshift when on battery
+    #[arg(long, global = true)]
+    no_auto_hz: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -91,31 +103,65 @@ enum Commands {
         json: bool,
     },
 
+    /// Rank running processes by estimated milliwatts burned & wakeup chatter (no root needed)
+    Top {
+        /// Number of top processes to display
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+
+        /// Sampling window in milliseconds
+        #[arg(long, default_value_t = 1200)]
+        sample_ms: u64,
+    },
+
+    /// Demote a noisy background PID to nice +19 & SCHED_IDLE to stop C-state wakeups
+    Demote {
+        /// Process ID (PID) to demote
+        pid: u32,
+    },
+
+    /// Restore a demoted PID back to normal priority (nice 0 & SCHED_OTHER)
+    Undemote {
+        /// Process ID (PID) to restore
+        pid: u32,
+    },
+
+    /// Inspect battery health, cycles, and manage vendor-agnostic charge thresholds
+    Battery {
+        /// Set charge stop threshold (40..100, e.g. 80 to preserve battery longevity)
+        #[arg(long)]
+        limit: Option<u32>,
+
+        /// Optional charge start threshold (defaults to limit - 5)
+        #[arg(long)]
+        start: Option<u32>,
+    },
+
     /// Inspect NN weights (saved or prior) across canonical workload regimes (no root needed)
     Inspect,
 
-    /// Audit, safely apply, restore, or A/B verify hardware sysfs & Wi-Fi power optimizations
+    /// Audit, safely apply, restore, or A/B verify hardware sysfs & radio power optimizations
     Optimize {
-        /// Apply all safe hardware tweaks (snapshots originals first; HID devices protected)
+        /// Apply all safe hardware tweaks (snapshots originals first; HID & active BT protected)
         #[arg(long)]
         apply: bool,
 
-        /// Use maximum-battery-hours Endurance targets (turbo OFF, EPP=power, EC=low-power, ABM=3, GPU=battery)
+        /// Use maximum-battery-hours Endurance targets (turbo OFF, EPP=power, EC=low-power, ABM=3, GPU=battery, idle BT off)
         #[arg(long)]
         endurance: bool,
 
-        /// Restore original sysfs & Wi-Fi values from the saved snapshot
+        /// Restore original sysfs & radio values from the saved snapshot
         #[arg(long)]
         restore: bool,
 
-        /// Measure baseline Watts & projected hours, apply safe tweaks, and measure post-tweak delta
+        /// Measure baseline Watts & actual battery hours, apply safe tweaks, and measure post-tweak delta
         #[arg(long)]
         verify: bool,
     },
 
     /// One-command MAX BATTERY HOURS mode: applies all Endurance tweaks (with rollback snapshot) and measures Watt & hour gains
     Endurance {
-        /// Also attach the in-kernel sched_ext NN in Endurance mode (soft core-parking) after applying tweaks
+        /// Also attach the in-kernel sched_ext NN in Endurance mode (soft core-parking + chatty quarantine)
         #[arg(long)]
         run: bool,
 
@@ -165,6 +211,28 @@ enum Commands {
         #[arg(long)]
         endurance: bool,
     },
+
+    /// Install wattdog to /usr/local/bin + udev rules + systemd auto-tuning service(s)
+    Install {
+        /// Also install & enable wattdog-sched.service (in-kernel NN daemon on boot)
+        #[arg(long)]
+        with_sched: bool,
+
+        /// Configure installed services for Endurance mode instead of Auto AC/Battery
+        #[arg(long)]
+        endurance: bool,
+
+        /// Print planned actions without modifying system files
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Remove installed wattdog binary, udev rules, and systemd services
+    Uninstall {
+        /// Also restore original hardware sysfs knobs from snapshot
+        #[arg(long)]
+        restore: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -178,17 +246,49 @@ fn default_weights_path() -> PathBuf {
     resolve_config_dir().join("weights.json")
 }
 
-fn load_or_prior_weights(path: &PathBuf) -> (NnWeights, Option<(u32, f64)>) {
+fn load_or_prior_bank(path: &PathBuf) -> ([NnWeights; 3], Option<(u32, f64)>) {
     if path.exists() {
         match NnWeights::load_profile(path) {
-            Ok(p) => return (p.weights, Some((p.generation, p.best_loss))),
+            Ok(p) => {
+                let bank = p.regime_weights.unwrap_or_else(|| {
+                    [p.weights.clone(), p.weights.clone(), p.weights.clone()]
+                });
+                return (bank, Some((p.generation, p.best_loss)));
+            }
             Err(e) => eprintln!(
                 "note: could not load {}: {e}; using {NN_IN}->{NN_HIDDEN}->{NN_OUT} energy-aware prior",
                 path.display()
             ),
         }
     }
-    (NnWeights::energy_aware_prior(), None)
+    let prior = NnWeights::energy_aware_prior();
+    ([prior.clone(), prior.clone(), prior], None)
+}
+
+pub fn demote_pid_os(pid: u32) -> Result<()> {
+    let rc1 = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 19) };
+    if rc1 != 0 {
+        bail!(
+            "setpriority(pid={pid}, +19) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let param = libc::sched_param { sched_priority: 0 };
+    let _ = unsafe { libc::sched_setscheduler(pid as libc::pid_t, libc::SCHED_IDLE, &param) };
+    Ok(())
+}
+
+pub fn undemote_pid_os(pid: u32) -> Result<()> {
+    let param = libc::sched_param { sched_priority: 0 };
+    let _ = unsafe { libc::sched_setscheduler(pid as libc::pid_t, libc::SCHED_OTHER, &param) };
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 0) };
+    if rc != 0 {
+        bail!(
+            "setpriority(pid={pid}, 0) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -199,6 +299,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let weights_path = cli.weights.unwrap_or_else(default_weights_path);
+    let auto_hz = !cli.no_auto_hz;
 
     match cli.command.unwrap_or(Commands::Tui {
         no_train: false,
@@ -207,7 +308,7 @@ fn main() -> Result<()> {
         Commands::Tui { no_train, no_sched } => {
             let mut tel = TelemetryReader::new();
             let nr_cpus = tel.nr_cpus();
-            let (initial_weights, _) = load_or_prior_weights(&weights_path);
+            let (initial_bank, _) = load_or_prior_bank(&weights_path);
             let probe = tel.sample_fast();
             let (pmin, pmax, lg, smin, smax) = cli.profile.bounds(cli.lat_budget_us);
             let pwr_press = cli
@@ -227,9 +328,10 @@ fn main() -> Result<()> {
                     slice_max_us: smax,
                     power_pressure: pwr_press,
                     active_cpu_cap: cpu_cap,
+                    quarantine_enabled: true,
                     nn_enabled: true,
                 };
-                match WattdogScheduler::attach(&mut open_obj, nr_cpus, &initial_weights, &cfg) {
+                match WattdogScheduler::attach(&mut open_obj, nr_cpus, &initial_bank[0], &cfg) {
                     Ok(s) => (Some(s), None),
                     Err(e) => (None, Some(e.to_string())),
                 }
@@ -242,8 +344,10 @@ fn main() -> Result<()> {
                     train_enabled: !no_train,
                     lat_budget_us: cli.lat_budget_us,
                     profile: cli.profile,
+                    guided_dvfs: cli.guided_dvfs,
+                    auto_hz,
                     weights_path,
-                    initial_weights,
+                    initial_bank,
                 },
                 attach_err,
             )
@@ -261,6 +365,8 @@ fn main() -> Result<()> {
             eval_ms,
             perf_min,
             true,
+            cli.guided_dvfs,
+            auto_hz,
         ),
 
         Commands::Diagnose { json } => {
@@ -328,7 +434,10 @@ fn main() -> Result<()> {
                 println!("Whole System (BAT0): {:.2} W{rem_s}", sys_w);
                 if let Some(cpu_w) = hw.primary_watts {
                     let cpu_pct = (cpu_w / sys_w * 100.0).clamp(0.0, 100.0);
-                    println!("  ├─ CPU / SoC ({}): {:.2} W ({:.0}%)", hw.primary_source, cpu_w, cpu_pct);
+                    println!(
+                        "  ├─ CPU / SoC ({}): {:.2} W ({:.0}%)",
+                        hw.primary_source, cpu_w, cpu_pct
+                    );
                 }
                 if let Some(plat_w) = hw.platform_watts {
                     let plat_pct = (plat_w / sys_w * 100.0).clamp(0.0, 100.0);
@@ -372,7 +481,13 @@ fn main() -> Result<()> {
                             format!(", {c} cycles)")
                         }
                     })
-                    .unwrap_or_else(|| if health.is_empty() { String::new() } else { ")".into() });
+                    .unwrap_or_else(|| {
+                        if health.is_empty() {
+                            String::new()
+                        } else {
+                            ")".into()
+                        }
+                    });
                 let eta = b
                     .remaining_hours
                     .map(|h| format!(" · {:.1}h remaining", h))
@@ -406,11 +521,11 @@ fn main() -> Result<()> {
             }
 
             let bad: Vec<_> = tweaks.iter().filter(|t| t.safe && !t.is_optimal).collect();
-            let hid_protected = tweaks.iter().filter(|t| !t.safe).count();
+            let protected = tweaks.iter().filter(|t| !t.safe).count();
             println!(
-                "\nHardware Sysfs Audit: {} safe tweaks available ({} HID input devices protected)",
+                "\nHardware Sysfs Audit: {} safe tweaks available ({} active HID/BT devices protected)",
                 bad.len(),
-                hid_protected
+                protected
             );
             for tw in bad.iter().take(14) {
                 println!(
@@ -423,7 +538,7 @@ fn main() -> Result<()> {
             }
             if bad.len() > 14 {
                 println!(
-                    "  ... and {} more (`wattdog optimize` for full list)",
+                    "  ... and {} more (`wattdog optimize --endurance` for full list)",
                     bad.len() - 14
                 );
             }
@@ -438,12 +553,98 @@ fn main() -> Result<()> {
             Ok(())
         }
 
+        Commands::Top { limit, sample_ms } => {
+            let mut tel = TelemetryReader::new();
+            let _ = tel.sample();
+            thread::sleep(Duration::from_millis(sample_ms.max(300)));
+            let hw = tel.sample();
+
+            let cpu_w = hw.primary_watts.unwrap_or(5.0);
+            let total_cpu_pct: f64 = hw
+                .top_procs
+                .iter()
+                .map(|p| p.cpu_pct)
+                .sum::<f64>()
+                .max(1.0);
+
+            println!(
+                "=== wattdog top — per-app power blame (CPU/SoC: {:.2} W {}{}) ===",
+                cpu_w,
+                hw.primary_source,
+                hw.system_watts
+                    .map(|s| format!(" · Whole System: {s:.2} W"))
+                    .unwrap_or_default()
+            );
+            println!(
+                "{:<8} {:<22} {:>9} {:>7} {:>9}  {}",
+                "PID", "COMMAND", "EST mW", "CPU%", "WAKE/s", "NOTE"
+            );
+            println!("{}", "-".repeat(86));
+
+            let mut scored: Vec<_> = hw
+                .top_procs
+                .iter()
+                .map(|p| {
+                    let est_mw =
+                        ((cpu_w * 1000.0) * (p.cpu_pct / total_cpu_pct) + p.wakeups_per_sec * 1.2)
+                            .min(cpu_w * 1000.0);
+                    (p, est_mw)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+            for (p, est_mw) in scored.into_iter().take(limit) {
+                let is_system_critical = is_system_critical_comm(&p.comm);
+                let note = if is_system_critical {
+                    "system/interactive (do not demote)".into()
+                } else if p.wakeups_per_sec > 120.0 && p.cpu_pct < 12.0 {
+                    format!("chatty bg poller -> `wattdog demote {}`", p.pid)
+                } else if est_mw > 800.0 {
+                    format!("heavy CPU consumer (`wattdog demote {}`)", p.pid)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{:<8} {:<22} {:>7.0}mW {:>6.1}% {:>8.0}/s  {}",
+                    p.pid,
+                    truncate_str(&p.comm, 22),
+                    est_mw,
+                    p.cpu_pct,
+                    p.wakeups_per_sec,
+                    note
+                );
+            }
+            Ok(())
+        }
+
+        Commands::Demote { pid } => {
+            demote_pid_os(pid)?;
+            println!(
+                "Demoted PID {pid} -> nice +19 & SCHED_IDLE (restore with `wattdog undemote {pid}`)"
+            );
+            Ok(())
+        }
+
+        Commands::Undemote { pid } => {
+            undemote_pid_os(pid)?;
+            println!("Restored PID {pid} -> nice 0 & SCHED_OTHER");
+            Ok(())
+        }
+
+        Commands::Battery { limit, start } => {
+            if let Some(lim) = limit {
+                set_battery_limit(lim, start)?;
+            }
+            print_battery_report()
+        }
+
         Commands::Inspect => {
-            let (weights, meta) = load_or_prior_weights(&weights_path);
+            let (bank, meta) = load_or_prior_bank(&weights_path);
+            let weights = &bank[0];
             let (pmin, pmax, lg, smin, smax) = cli.profile.bounds(cli.lat_budget_us);
 
             println!(
-                "=== wattdog Q10 neural network inspector ({NN_IN} -> {NN_HIDDEN} ReLU -> {NN_OUT}, {NN_PARAM_COUNT} params) ==="
+                "=== wattdog Q10 neural network inspector ({NN_IN} -> {NN_HIDDEN} ReLU -> {NN_OUT}, {NN_PARAM_COUNT} params × 3 regimes) ==="
             );
             match meta {
                 Some((generation, loss)) => println!(
@@ -547,7 +748,7 @@ fn main() -> Result<()> {
             println!("{}", "-".repeat(96));
             for tw in tweaks {
                 let status = if !tw.safe {
-                    "HID-SAFE"
+                    "PROTECTED"
                 } else if tw.is_optimal {
                     "GOOD"
                 } else {
@@ -581,7 +782,9 @@ fn main() -> Result<()> {
             }
 
             if run {
-                println!("\nLaunching in-kernel sched_ext NN in ENDURANCE mode (soft core-parking)...\n");
+                println!(
+                    "\nLaunching in-kernel sched_ext NN in ENDURANCE mode (soft core-parking + chatty quarantine)...\n"
+                );
                 return run_headless_scheduler(
                     PowerProfile::Endurance,
                     cli.lat_budget_us,
@@ -589,7 +792,9 @@ fn main() -> Result<()> {
                     true,
                     1500,
                     None,
-                    false, // keep Endurance hardware tweaks active after Ctrl+C (restore via `optimize --restore`)
+                    false,
+                    cli.guided_dvfs,
+                    auto_hz,
                 );
             }
             Ok(())
@@ -604,7 +809,7 @@ fn main() -> Result<()> {
             markdown,
             json,
         } => {
-            let (initial_weights, _) = load_or_prior_weights(&weights_path);
+            let (bank, _) = load_or_prior_bank(&weights_path);
             let save_path = if save_weights {
                 Some(weights_path.as_path())
             } else {
@@ -617,7 +822,7 @@ fn main() -> Result<()> {
                 cooldown_secs: cooldown,
                 lat_budget_us: cli.lat_budget_us,
                 profile: cli.profile,
-                initial_weights,
+                initial_weights: bank[0].clone(),
                 save_weights_path: save_path,
                 markdown,
                 json,
@@ -631,6 +836,14 @@ fn main() -> Result<()> {
             print!("{}", generate_systemd_export(with_sched, endurance));
             Ok(())
         }
+
+        Commands::Install {
+            with_sched,
+            endurance,
+            dry_run,
+        } => install_wattdog(with_sched, endurance, cli.guided_dvfs, dry_run),
+
+        Commands::Uninstall { restore } => uninstall_wattdog(restore),
     }
 }
 
@@ -683,7 +896,7 @@ fn run_optimize_verify(snap: &std::path::Path, mode: OptimizeMode) -> Result<()>
         snap.display()
     );
     let (applied, notes) = apply_safe_tweaks_for_mode(snap, mode)?;
-    println!("      Applied {applied} hardware/radio tweaks (HID devices protected).");
+    println!("      Applied {applied} hardware/radio tweaks (HID & active BT protected).");
     for note in notes {
         eprintln!("      note: {note}");
     }
@@ -757,6 +970,7 @@ fn run_optimize_verify(snap: &std::path::Path, mode: OptimizeMode) -> Result<()>
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_headless_scheduler(
     profile: PowerProfile,
     lat_budget_us: u64,
@@ -765,10 +979,12 @@ fn run_headless_scheduler(
     eval_ms: u64,
     perf_min_override: Option<u32>,
     restore_dvfs_on_exit: bool,
+    guided_dvfs: bool,
+    auto_hz: bool,
 ) -> Result<()> {
     let mut tel = TelemetryReader::new();
     let nr_cpus = tel.nr_cpus();
-    let (initial_weights, _) = load_or_prior_weights(weights_path);
+    let (initial_bank, _) = load_or_prior_bank(weights_path);
     let probe = tel.sample_fast();
     let (base_pmin, pmax, lg, smin, smax) = profile.bounds(lat_budget_us);
     let pmin = perf_min_override.unwrap_or(base_pmin).clamp(64, pmax);
@@ -783,12 +999,14 @@ fn run_headless_scheduler(
         slice_max_us: smax,
         power_pressure: pwr_press,
         active_cpu_cap: cpu_cap,
+        quarantine_enabled: true,
         nn_enabled: true,
     };
 
     let mut open_obj = MaybeUninit::<OpenObject>::uninit();
-    let mut sched = WattdogScheduler::attach(&mut open_obj, nr_cpus, &initial_weights, &cfg)?;
-    let mut dvfs = DynamicDvfsController::new(true, restore_dvfs_on_exit);
+    let mut sched = WattdogScheduler::attach(&mut open_obj, nr_cpus, &initial_bank[0], &cfg)?;
+    let mut dvfs =
+        DynamicDvfsController::with_options(true, restore_dvfs_on_exit, guided_dvfs, auto_hz);
     dvfs.update(
         profile,
         probe.on_battery,
@@ -805,17 +1023,22 @@ fn run_headless_scheduler(
     })?;
 
     println!(
-        "wattdog attached to sched_ext ({nr_cpus} CPUs | Q10 {NN_IN}->{NN_HIDDEN}->{NN_OUT} ({NN_PARAM_COUNT} params) | profile={} | core_cap={} | budget={lg}µs)",
+        "wattdog attached to sched_ext ({nr_cpus} CPUs | Q10 {NN_IN}->{NN_HIDDEN}->{NN_OUT} ({NN_PARAM_COUNT}×3 regimes) | profile={} | core_cap={} | dvfs={} | budget={lg}µs)",
         profile.label(),
         if cpu_cap == 0 {
             "all".into()
         } else {
             format!("{cpu_cap} CPUs")
+        },
+        if dvfs.status.guided_in_kernel {
+            "in-kernel-guided"
+        } else {
+            "closed-loop-epp"
         }
     );
     println!("Press Ctrl+C to cleanly detach and restore stock Linux scheduler.\n");
 
-    let mut cma = OnlineCmaEs::new(initial_weights, lg as f64, 0x5744_4F47);
+    let mut bank = RegimeCmaBank::new(initial_bank, lg as f64, 0x5744_4F47);
     let _ = tel.sample_fast();
     let _ = sched.read_stats_delta();
 
@@ -841,16 +1064,26 @@ fn run_headless_scheduler(
             ks.lat_guard_trips,
         );
 
+        // Regime-aware hot-swap (prevents catastrophic forgetting across Idle / Mixed / Compute)
+        if let Some(regime_w) = bank.observe_regime(hw.c0_active_pct) {
+            let _ = sched.hot_swap_weights(&regime_w, bank.active().generation);
+        }
+
         if train && hw.primary_watts.is_some() {
-            let (next_w, _, rejected) = cma.report_and_next(EvalMetrics {
+            let active = bank.active_mut();
+            let (next_w, _, rejected) = active.report_and_next(EvalMetrics {
                 avg_watts: watts,
                 p99_lat_us: ks.p99_lat_us,
                 guard_trips: ks.lat_guard_trips,
                 c3_pct: hw.deepest_cstate_pct,
                 active_util_frac: hw.c0_active_pct / 100.0,
             });
-            let swap_target = if rejected { &cma.best_weights } else { &next_w };
-            sched.hot_swap_weights(swap_target, cma.generation)?;
+            let swap_target = if rejected {
+                &active.best_weights
+            } else {
+                &next_w
+            };
+            sched.hot_swap_weights(swap_target, active.generation)?;
         }
 
         let hrs_s = hw
@@ -867,27 +1100,27 @@ fn run_headless_scheduler(
             .map(|sw| format!(" sys={sw:4.1}W"))
             .unwrap_or_default();
         println!(
-            "gen={:<3} cpu={:4.2}W{sys_s} ({}) ΔW={:+5.2} deepC={:4.1}% perf={:4.0} pack={:4.1}% park={:<4} boost={} p99={:5.0}µs guard={}",
-            cma.generation,
+            "[{:<10}] gen={:<2} cpu={:4.2}W{sys_s} ({}) ΔW={:+5.2} deepC={:4.1}% pack={:4.1}% park={:<4} quar={:<4} boost={} p99={:4.0}µs",
+            bank.active_regime.label(),
+            bank.active().generation,
             watts,
             hrs_s,
-            cma.last_residual_w,
+            bank.active().last_residual_w,
             hw.deepest_cstate_pct,
-            ks.avg_perf,
             ks.pack_ratio_pct,
             ks.parked_saves,
+            ks.quarantined,
             boost_s,
             ks.p99_lat_us,
-            ks.lat_guard_trips,
         );
     }
 
-    if train && cma.generation > 0 {
-        if let Ok(()) =
-            cma.best_weights
-                .save_profile(weights_path, cma.generation, cma.best_loss)
-        {
-            println!("\nSaved best NN weights to {}", weights_path.display());
+    if train && bank.total_generations() > 0 {
+        if let Ok(()) = bank.save_to(weights_path) {
+            println!(
+                "\nSaved 3-regime NN weights to {}",
+                weights_path.display()
+            );
         }
     }
     println!("Detaching wattdog cleanly...");
@@ -901,4 +1134,45 @@ fn ascii_bar(pct: f64, width: usize) -> String {
         .round()
         .clamp(0.0, width as f64) as usize;
     format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+fn is_system_critical_comm(comm: &str) -> bool {
+    let lower = comm.to_lowercase();
+    lower.starts_with("kworker")
+        || lower.starts_with("ksoftirqd")
+        || lower.starts_with("rcu_")
+        || lower.starts_with("migration")
+        || lower.starts_with("irq/")
+        || lower.starts_with("kswapd")
+        || lower.starts_with("watchdog")
+        || matches!(
+            lower.as_str(),
+            "systemd"
+                | "hyprland"
+                | "sway"
+                | "gnome-shell"
+                | "kwin_wayland"
+                | "kwin_x11"
+                | "mutter"
+                | "wayfire"
+                | "river"
+                | "niri"
+                | "xorg"
+                | "xwayland"
+                | "pipewire"
+                | "pipewire-pulse"
+                | "wireplumber"
+                | "pulseaudio"
+                | "wattdog"
+        )
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }

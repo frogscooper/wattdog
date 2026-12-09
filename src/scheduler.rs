@@ -11,7 +11,8 @@ use std::time::Instant;
 
 use crate::bpf_intf::{
     wattdog_cpu_stats, wattdog_cpu_topo, wattdog_nn_ctrl, wattdog_nn_weights, wattdog_pid_stats,
-    WATTDOG_LAT_BUCKETS, WATTDOG_MAX_CPUS,
+    WATTDOG_LAT_BUCKETS, WATTDOG_MAX_CPUS, WATTDOG_PID_POLICY_EXEMPT, WATTDOG_PID_POLICY_NORMAL,
+    WATTDOG_PID_POLICY_QUARANTINE,
 };
 use crate::bpf_skel::{BpfSkel, BpfSkelBuilder};
 use crate::nn::{NnWeights, NN_IN, NN_OUT};
@@ -41,6 +42,14 @@ pub struct KernelCpuSnapshot {
     pub dispatches_delta: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum PidPolicy {
+    Normal,
+    Quarantine,
+    Exempt,
+}
+
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
 pub struct KernelStatsDelta {
@@ -48,6 +57,7 @@ pub struct KernelStatsDelta {
     pub packed: u64,
     pub spread: u64,
     pub parked_saves: u64,
+    pub quarantined: u64,
     pub nn_inferences: u64,
     pub avg_perf: f64,
     pub avg_slice_ms: f64,
@@ -66,6 +76,7 @@ pub struct KernelStatsDelta {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct KernelPidStat {
     pub pid: u32,
     pub comm: String,
@@ -73,6 +84,7 @@ pub struct KernelPidStat {
     pub cpu_pct: f64,
     pub max_lat_us: f64,
     pub pack_pct: f64,
+    pub quarantine_pct: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +96,7 @@ pub struct SchedulerConfig {
     pub slice_max_us: u64,
     pub power_pressure: u32,
     pub active_cpu_cap: u32,
+    pub quarantine_enabled: bool,
     pub nn_enabled: bool,
 }
 
@@ -97,6 +110,7 @@ impl Default for SchedulerConfig {
             slice_max_us: 10_000,
             power_pressure: 256,
             active_cpu_cap: 0,
+            quarantine_enabled: true,
             nn_enabled: true,
         }
     }
@@ -120,6 +134,7 @@ struct AggregatedCpuStats {
     packed: u64,
     spread: u64,
     parked_saves: u64,
+    quarantined: u64,
     nn_inferences: u64,
     perf_sum: u64,
     perf_samples: u64,
@@ -205,8 +220,10 @@ impl<'obj> WattdogScheduler<'obj> {
             slice_max_ns: smax,
             power_pressure: cfg.power_pressure.min(1024),
             active_cpu_cap: cfg.active_cpu_cap,
+            quarantine_enabled: u32::from(cfg.quarantine_enabled),
             generation: 0,
             nr_cpus: nr_cpus as u32,
+            pad: 0,
         };
         skel.maps
             .nn_ctrl_map
@@ -301,6 +318,35 @@ impl<'obj> WattdogScheduler<'obj> {
         self.push_ctrl()
     }
 
+    /// Set an explicit per-PID scheduling policy inside the live kernel (`Quarantine` -> Core 0,
+    /// `Exempt` -> always spread/boost, `Normal` -> remove override).
+    pub fn set_pid_policy(&mut self, pid: u32, policy: PidPolicy) -> Result<()> {
+        let key = pid.to_ne_bytes();
+        match policy {
+            PidPolicy::Normal => {
+                let _ = self.skel.maps.pid_policy_map.delete(&key);
+            }
+            PidPolicy::Quarantine => {
+                let val = (WATTDOG_PID_POLICY_QUARANTINE as u32).to_ne_bytes();
+                self.skel
+                    .maps
+                    .pid_policy_map
+                    .update(&key, &val, MapFlags::ANY)
+                    .context("updating pid_policy_map (quarantine)")?;
+            }
+            PidPolicy::Exempt => {
+                let val = (WATTDOG_PID_POLICY_EXEMPT as u32).to_ne_bytes();
+                self.skel
+                    .maps
+                    .pid_policy_map
+                    .update(&key, &val, MapFlags::ANY)
+                    .context("updating pid_policy_map (exempt)")?;
+            }
+        }
+        let _ = WATTDOG_PID_POLICY_NORMAL;
+        Ok(())
+    }
+
     pub fn nn_enabled(&self) -> bool {
         self.ctrl.nn_enabled != 0
     }
@@ -333,6 +379,7 @@ impl<'obj> WattdogScheduler<'obj> {
         let packed = cur.packed.saturating_sub(prev.packed);
         let spread = cur.spread.saturating_sub(prev.spread);
         let parked_saves = cur.parked_saves.saturating_sub(prev.parked_saves);
+        let quarantined = cur.quarantined.saturating_sub(prev.quarantined);
         let nn_inferences = cur.nn_inferences.saturating_sub(prev.nn_inferences);
         let perf_sum = cur.perf_sum.saturating_sub(prev.perf_sum);
         let perf_samples = cur.perf_samples.saturating_sub(prev.perf_samples);
@@ -399,6 +446,7 @@ impl<'obj> WattdogScheduler<'obj> {
             packed,
             spread,
             parked_saves,
+            quarantined,
             nn_inferences,
             avg_perf,
             avg_slice_ms,
@@ -465,6 +513,11 @@ impl<'obj> WattdogScheduler<'obj> {
             } else {
                 0.0
             };
+            let quarantine_pct = if total_ps > 0 {
+                (ps.quarantined_cnt as f64 / total_ps as f64) * 100.0
+            } else {
+                0.0
+            };
 
             out.push(KernelPidStat {
                 pid: ps.pid,
@@ -473,6 +526,7 @@ impl<'obj> WattdogScheduler<'obj> {
                 cpu_pct,
                 max_lat_us: ps.max_lat_ns as f64 / 1000.0,
                 pack_pct,
+                quarantine_pct,
             });
         }
 
@@ -511,6 +565,7 @@ impl<'obj> WattdogScheduler<'obj> {
                 agg.packed += st.packed;
                 agg.spread += st.spread;
                 agg.parked_saves += st.parked_saves;
+                agg.quarantined += st.quarantined;
                 agg.nn_inferences += st.nn_inferences;
                 agg.perf_sum += st.perf_sum;
                 agg.perf_samples += st.perf_samples;

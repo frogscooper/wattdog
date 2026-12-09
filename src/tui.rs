@@ -25,16 +25,18 @@ use std::time::{Duration, Instant};
 
 use crate::dvfs::DynamicDvfsController;
 use crate::nn::{
-    EvalMetrics, NnWeights, OnlineCmaEs, PowerProfile, FEATURE_NAMES, HIDDEN_NAMES, NN_IN,
+    EvalMetrics, NnWeights, PowerProfile, RegimeCmaBank, FEATURE_NAMES, HIDDEN_NAMES, NN_IN,
 };
 use crate::optimize::{
     apply_safe_tweaks, apply_safe_tweaks_for_mode, apply_single_tweak, audit_hardware_for_mode,
     default_snapshot_path, restore_snapshot, HardwareTweak, OptimizeMode,
 };
 use crate::scheduler::{
-    KernelPidStat, KernelStatsDelta, WattdogScheduler, LAT_BUCKET_BOUNDS_US, LAT_BUCKET_LABELS,
+    KernelPidStat, KernelStatsDelta, PidPolicy, WattdogScheduler, LAT_BUCKET_BOUNDS_US,
+    LAT_BUCKET_LABELS,
 };
 use crate::telemetry::{CpuTopologyEntry, HardwareSnapshot, TelemetryReader};
+use crate::{demote_pid_os, undemote_pid_os};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -77,8 +79,10 @@ pub struct TuiOptions {
     pub train_enabled: bool,
     pub lat_budget_us: u64,
     pub profile: PowerProfile,
+    pub guided_dvfs: bool,
+    pub auto_hz: bool,
     pub weights_path: PathBuf,
-    pub initial_weights: NnWeights,
+    pub initial_bank: [NnWeights; 3],
 }
 
 struct AppState {
@@ -120,7 +124,8 @@ struct AppState {
     nn_attached: bool,
     nn_enabled: bool,
     active_weights: NnWeights,
-    cma: OnlineCmaEs,
+    bank: RegimeCmaBank,
+    last_demoted_pid: Option<u32>,
     status_msg: String,
     weights_path: PathBuf,
 
@@ -168,7 +173,8 @@ pub fn run_tui(
         opt_table_state.select(Some(0));
     }
 
-    let mut dvfs = DynamicDvfsController::new(nn_attached, true);
+    let mut dvfs =
+        DynamicDvfsController::with_options(nn_attached, true, opts.guided_dvfs, opts.auto_hz);
     if nn_attached {
         dvfs.update(
             opts.profile,
@@ -181,8 +187,8 @@ pub fn run_tui(
     }
 
     let (_, _, eff_budget, _, _) = opts.profile.bounds(opts.lat_budget_us);
-    let active_weights = opts.initial_weights.clone();
-    let cma = OnlineCmaEs::new(opts.initial_weights, eff_budget as f64, 0x5744_4F47);
+    let active_weights = opts.initial_bank[0].clone();
+    let bank = RegimeCmaBank::new(opts.initial_bank, eff_budget as f64, 0x5744_4F47);
 
     let mut state = AppState {
         tab: Tab::Overview,
@@ -217,7 +223,8 @@ pub fn run_tui(
         nn_attached,
         nn_enabled,
         active_weights,
-        cma,
+        bank,
+        last_demoted_pid: None,
         status_msg,
         weights_path: opts.weights_path,
         last_eval: Instant::now(),
@@ -316,7 +323,7 @@ pub fn run_tui(
                             let cap = state
                                 .profile
                                 .active_cpu_cap(state.topology.len(), state.hw.on_battery);
-                            state.cma.lat_budget_us = lg as f64;
+                            state.bank.set_lat_budget_us(lg as f64);
                             state.status_msg = format!(
                                 "Profile -> {} (perf {}..{} | cap {} | slice {:.1}..{:.1}ms | guard {}µs)",
                                 state.profile.label(),
@@ -336,7 +343,7 @@ pub fn run_tui(
                             state.lat_budget_us = state.lat_budget_us.saturating_sub(250).max(500);
                             push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
                             let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
-                            state.cma.lat_budget_us = lg as f64;
+                            state.bank.set_lat_budget_us(lg as f64);
                             state.status_msg =
                                 format!("Tightened latency guardrail budget -> {lg} µs");
                         }
@@ -344,19 +351,47 @@ pub fn run_tui(
                             state.lat_budget_us = (state.lat_budget_us + 250).min(15_000);
                             push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
                             let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
-                            state.cma.lat_budget_us = lg as f64;
+                            state.bank.set_lat_budget_us(lg as f64);
                             state.status_msg =
                                 format!("Relaxed latency guardrail budget -> {lg} µs");
+                        }
+                        KeyCode::Char('d') => {
+                            let target = if state.nn_attached {
+                                state.kpids.first().map(|p| (p.pid, p.comm.clone()))
+                            } else {
+                                state.hw.top_procs.first().map(|p| (p.pid, p.comm.clone()))
+                            };
+                            if let Some((pid, comm)) = target {
+                                let _ = demote_pid_os(pid);
+                                if let Some(s) = sched.as_mut() {
+                                    let _ = s.set_pid_policy(pid, PidPolicy::Quarantine);
+                                }
+                                state.last_demoted_pid = Some(pid);
+                                state.status_msg = format!(
+                                    "Quarantined & demoted PID {pid} ({comm}) -> Core 0 + nice +19 (press 'u' to undo)"
+                                );
+                            }
+                        }
+                        KeyCode::Char('u') => {
+                            if let Some(pid) = state.last_demoted_pid.take() {
+                                let _ = undemote_pid_os(pid);
+                                if let Some(s) = sched.as_mut() {
+                                    let _ = s.set_pid_policy(pid, PidPolicy::Normal);
+                                }
+                                state.status_msg = format!(
+                                    "Restored PID {pid} -> normal priority & kernel scheduling"
+                                );
+                            }
                         }
                         KeyCode::Char('t') => {
                             if state.nn_attached {
                                 state.train_enabled = !state.train_enabled;
                                 if !state.train_enabled {
-                                    state.active_weights = state.cma.best_weights.clone();
+                                    state.active_weights = state.bank.active().best_weights.clone();
                                     if let Some(s) = sched.as_mut() {
                                         let _ = s.hot_swap_weights(
                                             &state.active_weights,
-                                            state.cma.generation,
+                                            state.bank.active().generation,
                                         );
                                     }
                                     state.status_msg =
@@ -387,14 +422,15 @@ pub fn run_tui(
                         KeyCode::Char('R') => {
                             let prior = NnWeights::energy_aware_prior();
                             let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
-                            state.cma = OnlineCmaEs::new(prior.clone(), lg as f64, 0x5744_4F47);
+                            state.bank =
+                                RegimeCmaBank::from_single(prior.clone(), lg as f64, 0x5744_4F47);
                             state.active_weights = prior;
                             state.loss_history.clear();
                             if let Some(s) = sched.as_mut() {
                                 let _ = s.hot_swap_weights(&state.active_weights, 0);
                             }
                             state.status_msg =
-                                "Reset NN weights & CMA-ES to built-in energy-aware prior".into();
+                                "Reset all 3 regime NN banks to built-in energy-aware prior".into();
                         }
                         KeyCode::Char('e') => {
                             let snap = default_snapshot_path();
@@ -452,15 +488,11 @@ pub fn run_tui(
                             }
                         }
                         KeyCode::Char('s') => {
-                            match state.cma.best_weights.save_profile(
-                                &state.weights_path,
-                                state.cma.generation,
-                                state.cma.best_loss,
-                            ) {
+                            match state.bank.save_to(&state.weights_path) {
                                 Ok(_) => {
                                     state.status_msg = format!(
-                                        "Saved NN weights (gen {}) to {}",
-                                        state.cma.generation,
+                                        "Saved 3-regime NN weights (total gen {}) to {}",
+                                        state.bank.total_generations(),
                                         state.weights_path.display()
                                     );
                                 }
@@ -539,6 +571,15 @@ pub fn run_tui(
                             state.p99_history.remove(0);
                         }
 
+                        // Regime-aware hot-swap between Idle/Light, Mixed/UI, and Compute banks
+                        if let Some(regime_w) = state.bank.observe_regime(state.hw.c0_active_pct) {
+                            state.active_weights = regime_w;
+                            let _ = s.hot_swap_weights(
+                                &state.active_weights,
+                                state.bank.active().generation,
+                            );
+                        }
+
                         if state.train_enabled && state.nn_enabled {
                             if let Some(w) = state.hw.primary_watts {
                                 state.eval_watts_sum += w;
@@ -555,44 +596,43 @@ pub fn run_tui(
                                 let avg_w = state.eval_watts_sum / state.eval_watts_cnt as f64;
                                 let avg_c3 = state.eval_c3_sum / state.eval_watts_cnt as f64;
                                 let avg_c0 = state.eval_c0_sum / state.eval_watts_cnt as f64;
+                                let regime_label = state.bank.active_regime.label();
+                                let active = state.bank.active_mut();
                                 let (next_w, gen_done, rejected) =
-                                    state.cma.report_and_next(EvalMetrics {
+                                    active.report_and_next(EvalMetrics {
                                         avg_watts: avg_w,
                                         p99_lat_us: state.eval_p99_max,
                                         guard_trips: state.eval_guard_trips,
                                         c3_pct: avg_c3,
                                         active_util_frac: avg_c0 / 100.0,
                                     });
+                                let cur_gen = active.generation;
+                                let cur_best = active.best_loss;
+                                let cur_sigma = active.sigma();
+                                let cur_resid = active.last_residual_w;
+                                let cur_last_loss = active.last_loss;
+                                let best_w = active.best_weights.clone();
+
                                 if rejected {
                                     state.safety_rejections += 1;
-                                    state.active_weights = state.cma.best_weights.clone();
-                                    let _ = s.hot_swap_weights(
-                                        &state.active_weights,
-                                        state.cma.generation,
-                                    );
+                                    state.active_weights = best_w;
+                                    let _ = s.hot_swap_weights(&state.active_weights, cur_gen);
                                     state.status_msg = format!(
-                                        "Guardrail rejected candidate (p99={:.0}µs) — reverted to best",
+                                        "[{regime_label}] Guardrail rejected candidate (p99={:.0}µs) — reverted to best",
                                         state.eval_p99_max
                                     );
                                 } else {
                                     state.active_weights = next_w;
-                                    let _ = s.hot_swap_weights(
-                                        &state.active_weights,
-                                        state.cma.generation,
-                                    );
+                                    let _ = s.hot_swap_weights(&state.active_weights, cur_gen);
                                     if gen_done {
                                         state.status_msg = format!(
-                                            "CMA-ES gen {} complete | best loss {:.2} | σ={:.3} | resid {:+.2}W",
-                                            state.cma.generation,
-                                            state.cma.best_loss,
-                                            state.cma.sigma(),
-                                            state.cma.last_residual_w
+                                            "[{regime_label}] CMA-ES gen {cur_gen} | best {cur_best:.2} | σ={cur_sigma:.3} | resid {cur_resid:+.2}W"
                                         );
                                     }
                                 }
 
                                 state.loss_history.push(
-                                    (state.cma.last_loss * 100.0).clamp(0.0, 50_000.0) as u64,
+                                    (cur_last_loss * 100.0).clamp(0.0, 50_000.0) as u64,
                                 );
                                 if state.loss_history.len() > 100 {
                                     state.loss_history.remove(0);
@@ -1016,29 +1056,30 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
         .gauge_style(Style::default().fg(Color::LightGreen))
         .ratio(pack_ratio)
         .label(format!(
-            "PACK {:.0}% │ SPREAD {:.0}% (bias {:+} · parked {})",
+            "PACK {:.0}% │ SPREAD {:.0}% (park {} · quar {})",
             s.kstats.pack_ratio_pct,
             (100.0 - s.kstats.pack_ratio_pct).clamp(0.0, 100.0),
-            s.kstats.last_pack_bias,
-            s.kstats.parked_saves
+            s.kstats.parked_saves,
+            s.kstats.quarantined
         ));
     f.render_widget(pack_gauge, nn_chunks[1]);
 
+    let active_cma = s.bank.active();
     let nn_lines = if s.nn_attached {
         vec![Line::from(format!(
-            "Gen {} ({}/{}) σ={:.3} Best={:.2} Resid={:+.2}W Rej={} Kicks={}",
-            s.cma.generation,
-            s.cma.candidate_idx + 1,
-            s.cma.lambda(),
-            s.cma.sigma(),
-            if s.cma.best_loss.is_finite() {
-                s.cma.best_loss
+            "[{}] Gen {} ({}/{}) σ={:.3} Best={:.2} Resid={:+.2}W Rej={}",
+            s.bank.active_regime.label(),
+            active_cma.generation,
+            active_cma.candidate_idx + 1,
+            active_cma.lambda(),
+            active_cma.sigma(),
+            if active_cma.best_loss.is_finite() {
+                active_cma.best_loss
             } else {
                 0.0
             },
-            s.cma.last_residual_w,
+            active_cma.last_residual_w,
             s.safety_rejections,
-            s.total_preempt_kicks
         ))]
     } else {
         vec![Line::styled(
@@ -1049,15 +1090,15 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
     let nn_meta = Paragraph::new(nn_lines)
         .block(
             Block::default()
-                .title(" Online Antithetic CMA-ES (Workload-Normalized) ")
+                .title(" Multi-Regime Antithetic CMA-ES (Workload-Normalized) ")
                 .borders(Borders::ALL),
         )
         .wrap(Wrap { trim: true });
     f.render_widget(nn_meta, nn_chunks[2]);
 
-    let p99_color = if s.kstats.p99_lat_us > s.cma.lat_budget_us {
+    let p99_color = if s.kstats.p99_lat_us > active_cma.lat_budget_us {
         Color::LightRed
-    } else if s.kstats.p99_lat_us > s.cma.lat_budget_us * 0.7 {
+    } else if s.kstats.p99_lat_us > active_cma.lat_budget_us * 0.7 {
         Color::Yellow
     } else {
         Color::LightGreen
@@ -1074,7 +1115,7 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
             ),
             Span::raw(format!(
                 " (budget {:.0}µs)  Guard={}",
-                s.cma.lat_budget_us, s.total_guard_trips
+                active_cma.lat_budget_us, s.total_guard_trips
             )),
         ]),
         Line::from(format!(
@@ -1141,7 +1182,7 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
             Block::default()
                 .title(format!(
                     " CMA-ES Loss Curve (P_hat slope {:.1}W/cpu) ",
-                    s.cma.power_model.slope_w
+                    s.bank.active().power_model.slope_w
                 ))
                 .borders(Borders::ALL),
         )
@@ -1149,45 +1190,60 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
         .style(Style::default().fg(Color::LightGreen));
     f.render_widget(loss_spark, left_b[1]);
 
-    // Top wakeup / power processes table
+    // Top wakeup / power processes table with per-app estimated mW blame & quarantine %
+    let cpu_w = s.hw.primary_watts.unwrap_or(4.0);
     let (header_cells, table_rows): (Vec<&str>, Vec<Row>) =
         if s.nn_attached && !s.kpids.is_empty() {
+            let tot_cpu: f64 = s.kpids.iter().map(|p| p.cpu_pct).sum::<f64>().max(1.0);
             let r = s
                 .kpids
                 .iter()
                 .map(|p| {
+                    let est_mw = ((cpu_w * 1000.0) * (p.cpu_pct / tot_cpu)
+                        + p.wakeups_per_sec * 1.2)
+                        .min(cpu_w * 1000.0);
                     Row::new(vec![
                         Cell::from(p.pid.to_string()),
                         Cell::from(p.comm.clone()),
+                        Cell::from(format!("{est_mw:.0}mW")),
                         Cell::from(format!("{:.0}/s", p.wakeups_per_sec)),
                         Cell::from(format!("{:.1}%", p.cpu_pct)),
-                        Cell::from(format!("{:.0}%", p.pack_pct)),
-                        Cell::from(format!("{:.0}µs", p.max_lat_us)),
+                        Cell::from(format!("{:.0}%/{:.0}%", p.pack_pct, p.quarantine_pct)),
                     ])
                 })
                 .collect();
             (
-                vec!["PID", "Command", "Wakeups", "CPU%", "Packed", "MaxLat"],
+                vec!["PID", "Command", "Est mW", "Wake/s", "CPU%", "Pk/Q%"],
                 r,
             )
         } else {
+            let tot_cpu: f64 = s
+                .hw
+                .top_procs
+                .iter()
+                .map(|p| p.cpu_pct)
+                .sum::<f64>()
+                .max(1.0);
             let r = s
                 .hw
                 .top_procs
                 .iter()
                 .map(|p| {
+                    let est_mw = ((cpu_w * 1000.0) * (p.cpu_pct / tot_cpu)
+                        + p.wakeups_per_sec * 1.2)
+                        .min(cpu_w * 1000.0);
                     Row::new(vec![
                         Cell::from(p.pid.to_string()),
                         Cell::from(p.comm.clone()),
+                        Cell::from(format!("{est_mw:.0}mW")),
                         Cell::from(format!("{:.0}/s", p.wakeups_per_sec)),
                         Cell::from(format!("{:.1}%", p.cpu_pct)),
-                        Cell::from("—"),
                         Cell::from("—"),
                     ])
                 })
                 .collect();
             (
-                vec!["PID", "Command", "CtxSw/s", "CPU%", "Packed", "MaxLat"],
+                vec!["PID", "Command", "Est mW", "CtxSw", "CPU%", "Pk/Q%"],
                 r,
             )
         };
@@ -1195,9 +1251,9 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
     let widths = [
         Constraint::Length(7),
         Constraint::Min(14),
-        Constraint::Length(10),
         Constraint::Length(8),
         Constraint::Length(8),
+        Constraint::Length(7),
         Constraint::Length(9),
     ];
     let table = Table::new(table_rows, widths)
@@ -1208,9 +1264,9 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
         .block(
             Block::default()
                 .title(if s.nn_attached {
-                    " Top Wakeup & Power Offenders (In-Kernel eBPF LRU) "
+                    " Top Power & Wakeup Offenders (eBPF · 'd' demote top / 'u' undo) "
                 } else {
-                    " Top Wakeup & Power Offenders (/proc fallback) "
+                    " Top Power & Wakeup Offenders (/proc · 'd' demote top / 'u' undo) "
                 })
                 .borders(Borders::ALL),
         );
@@ -1445,12 +1501,13 @@ fn draw_latency(f: &mut Frame, area: Rect, s: &AppState) {
         &s.cum_lat_hist
     };
 
+    let budget_us = s.bank.active().lat_budget_us;
     let bars: Vec<Bar> = (0..16)
         .map(|i| {
-            let over_budget = LAT_BUCKET_BOUNDS_US[i] > s.cma.lat_budget_us;
+            let over_budget = LAT_BUCKET_BOUNDS_US[i] > budget_us;
             let color = if over_budget {
                 Color::LightRed
-            } else if LAT_BUCKET_BOUNDS_US[i] > s.cma.lat_budget_us * 0.5 {
+            } else if LAT_BUCKET_BOUNDS_US[i] > budget_us * 0.5 {
                 Color::Yellow
             } else {
                 Color::LightGreen
@@ -1467,7 +1524,7 @@ fn draw_latency(f: &mut Frame, area: Rect, s: &AppState) {
             Block::default()
                 .title(format!(
                     " Live In-Kernel Wakeup-to-Run Latency Histogram (µs / ms) · Budget: {:.0} µs (use [ / ] to tune live) ",
-                    s.cma.lat_budget_us
+                    budget_us
                 ))
                 .borders(Borders::ALL),
         )
@@ -1666,6 +1723,7 @@ fn draw_help_overlay(f: &mut Frame, area: Rect) {
         Line::raw("  ↑/↓ or j/k, Enter    Navigate & apply single knob in Optimize tab"),
         Line::raw("  a / r                Apply all safe sysfs tweaks / Restore snapshot"),
         Line::raw("  s / R                Save best NN weights / Reset to energy-aware prior"),
+        Line::raw("  d / u                Quarantine & demote top offender / Undo demotion"),
         Line::raw("  ? / Esc              Close this help overlay"),
         Line::raw("  q / Ctrl+C           Quit and cleanly return to stock EEVDF"),
     ];

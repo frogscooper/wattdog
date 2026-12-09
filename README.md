@@ -7,11 +7,11 @@
 ![Rust](https://img.shields.io/badge/Rust-edition%202024-b7410e)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-22c55e)
 
-`wattdog` runs a quantized fixed-point neural network (`10 → 16 → 3`, Q10 integer arithmetic, 227 parameters) **directly inside the Linux kernel's CPU scheduler**, controlling **direct DVFS (`scx_bpf_cpuperf_set`)**, **LLC/SMT-aware core packing + soft core parking**, and **dynamic timeslice modulation** on every wakeup and tick — paired with a **closed-loop dynamic hardware DVFS/EPP/boost/ABM controller** that bridges `amd-pstate-epp` / `intel_pstate` active-mode hardware directly to the kernel NN.
+`wattdog` runs a quantized fixed-point neural network (`10 → 16 → 3`, Q10 integer arithmetic, 227 parameters × 3 workload regimes) **directly inside the Linux kernel's CPU scheduler**, controlling **direct DVFS (`scx_bpf_cpuperf_set`)**, **LLC/SMT-aware core packing + soft core parking**, **automatic chatty-background quarantine onto Core 0**, and **dynamic timeslice modulation** on every wakeup and tick — paired with a **closed-loop dynamic hardware DVFS/EPP/boost/ABM/Hz controller** (plus opt-in `--guided-dvfs` for true microsecond in-kernel `schedutil` control on AMD `amd-pstate` & Intel `intel_pstate`).
 
-In userspace, a pure-Rust **workload-normalized Antithetic Separable CMA-ES** trainer reads real hardware **RAPL energy counters**, **battery capacity/health/discharge**, and **`hwmon` APU/GPU PPT + thermal sensors** alongside **in-kernel 16-bucket p99 latency histograms** to evolve the weights online — cutting power draw **20–34%** without hurting interactive responsiveness.
+In userspace, a pure-Rust **3-regime workload-normalized Antithetic Separable CMA-ES** bank (`Idle/Light`, `Mixed/UI`, `Compute`) reads real hardware **RAPL energy counters**, **whole-system battery discharge (`BAT0`)**, and **`hwmon` APU/GPU PPT + thermal sensors** alongside **in-kernel 16-bucket p99 latency histograms** to evolve specialized weights per workload regime without catastrophic forgetting.
 
-It also ships a **4-tab live systems instrument TUI** (including a **Per-Core Neural Heatmap**, live **Neural Brain X-Ray**, **16-bucket Latency Histogram**, and **projected battery hours**) plus a **HID-safe hardware & radio optimizer** with a one-command **`wattdog endurance`** max-battery-hours mode covering CPU governor/min-freq/EPP/turbo-boost, `teo` cpuidle, ACPI `platform_profile`, AMD GPU DPM & Panel ABM, Wi-Fi radio power save, PCIe ASPM, PCI runtime PM, USB autosuspend, NMI watchdog, HD Audio powersave, VM `laptop_mode`/writeback, and SATA ALPM, with snapshot/rollback and measured A/B watt & hours verification.
+It also ships a **4-tab live systems instrument TUI** (with Per-Core Neural Matrix, Neural Brain X-Ray, 16-bucket Latency Histogram, per-app mW blame, and live `d`/`u` offender quarantine), a **vendor-agnostic battery charge-limit manager (`wattdog battery`)**, **`wattdog top`**, a **one-command `wattdog endurance` max-hours optimizer** (HID & active-Bluetooth protected), and **`sudo wattdog install` / `uninstall`** for zero-friction persistent tuning across Linux distros.
 
 ---
 
@@ -170,6 +170,9 @@ The trainer is a pure-Rust **Antithetic Separable CMA-ES** over all 227 paramete
 - AMD GPU DPM (`power_dpm_state`: `balanced`/`battery`, `power_dpm_force_performance_level`: `auto`)
 - AMD Panel Adaptive Backlight Management (`panel_power_savings` ABM level 2/3 — saves 0.8–1.8 W on eDP display)
 - Wi-Fi radio power save (`iw dev <iface> set power_save on` — saves 0.8–1.5 W idle)
+- Idle Bluetooth radio soft-block (strictly skips if any BT device is connected — saves 0.3–0.6 W)
+- Automatic >60Hz → 60Hz internal display downshift on battery (Hyprland / wlroots / Sway — no-op on 60Hz-only panels)
+- Vendor-agnostic battery charge thresholds (`wattdog battery --limit 80` across ThinkPad, Framework, ASUS, Dell, IdeaPad, MSI, System76, Tuxedo, etc.)
 - PCIe Active State Power Management (`ASPM`: `powersupersave`)
 - PCI runtime PM (skips host bridges)
 - USB autosuspend (HID devices strictly protected)
@@ -221,32 +224,39 @@ Global flags (usable with any subcommand):
 | `--weights <PATH>` | `~/.config/wattdog/weights.json` | Saved NN weight profile |
 | `--lat-budget-us <US>` | `2000` | p99 scheduling latency budget (hard guardrail) |
 | `--profile <MODE>` | `auto` | Power/latency profile: `auto`, `endurance`, `eco`, `balanced`, `performance` |
+| `--guided-dvfs` | `false` | Opt-in direct microsecond in-kernel DVFS (`amd_pstate=guided` / `intel_pstate=passive` + `schedutil`; restored on exit) |
+| `--no-auto-hz` | `false` | Disable automatic >60Hz → 60Hz panel downshift on battery |
 
 ### Quick start
 
 ```bash
-# 0. One-command MAX BATTERY HOURS mode (measures before/after W & projected hours; 100% reversible)
+# 0. One-command MAX BATTERY HOURS mode (measures before/after CPU + BAT0 Watts & hours; 100% reversible)
 sudo ./target/release/wattdog endurance
-sudo ./target/release/wattdog endurance --run   # + attach soft core-parking sched_ext NN
+sudo ./target/release/wattdog endurance --run --guided-dvfs
 
-# 1. One-shot hardware power, thermal, C-state & sysfs diagnosis (no root needed)
+# 1. Per-app milliwatt blame & noisy background poller control (no root needed)
+./target/release/wattdog top
+./target/release/wattdog demote <PID>
+./target/release/wattdog undemote <PID>
+
+# 2. Vendor-agnostic battery health & charge-limit manager
+./target/release/wattdog battery
+sudo ./target/release/wattdog battery --limit 80
+
+# 3. One-shot hardware power, thermal, C-state & sysfs diagnosis (no root needed)
 ./target/release/wattdog diagnose
 ./target/release/wattdog diagnose --json
 
-# 2. Inspect Q10 NN decisions & active hidden units across canonical workloads (no root needed)
-./target/release/wattdog inspect
-
-# 3. Launch the 4-tab live TUI + attach in-kernel sched_ext NN + online CMA-ES
+# 4. Launch the 4-tab live TUI + attach in-kernel sched_ext NN + 3-regime CMA-ES
 sudo ./target/release/wattdog
 
-# 4. Run headless in the terminal (saves best weights on Ctrl+C)
-sudo ./target/release/wattdog run --profile endurance
+# 5. Install persistently with udev rules + systemd auto AC/Battery daemon
+sudo ./target/release/wattdog install --with-sched --dry-run
+sudo ./target/release/wattdog install --with-sched
+sudo ./target/release/wattdog uninstall --restore
 
-# 5. Interleaved A/B benchmark: Stock Linux vs Wattdog (Watts, Joules, EDP, Deep-C, p99)
-sudo ./target/release/wattdog bench --profile endurance --duration 4 --warmup 10 --rounds 2 --markdown
-
-# 6. Restore all hardware/radio tweaks back to original values anytime
-sudo ./target/release/wattdog optimize --restore
+# 6. Interleaved A/B benchmark: Stock Linux vs Wattdog (Watts, Joules, EDP, Deep-C, p99)
+sudo ./target/release/wattdog bench --profile endurance --duration 3 --warmup 0 --rounds 2 --markdown
 ```
 
 ---

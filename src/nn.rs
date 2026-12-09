@@ -15,7 +15,45 @@ pub const NN_SCALE: f32 = 1024.0;
 pub const NN_SHIFT: i32 = 10;
 pub const NN_PARAM_COUNT: usize = NN_HIDDEN * NN_IN + NN_HIDDEN + NN_OUT * NN_HIDDEN + NN_OUT; // 227
 
-pub const PROFILE_VERSION: u32 = 2;
+pub const PROFILE_VERSION: u32 = 3;
+
+/// Workload regime for multi-slot NN weight specialization (prevents catastrophic forgetting
+/// when switching between idle/browsing, interactive/mixed, and heavy parallel compute).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadRegime {
+    IdleLight,
+    InteractiveMixed,
+    ComputeHeavy,
+}
+
+impl WorkloadRegime {
+    pub fn classify(c0_active_pct: f64) -> Self {
+        if c0_active_pct < 12.0 {
+            Self::IdleLight
+        } else if c0_active_pct < 48.0 {
+            Self::InteractiveMixed
+        } else {
+            Self::ComputeHeavy
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::IdleLight => 0,
+            Self::InteractiveMixed => 1,
+            Self::ComputeHeavy => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IdleLight => "IDLE/LIGHT",
+            Self::InteractiveMixed => "MIXED/UI",
+            Self::ComputeHeavy => "COMPUTE",
+        }
+    }
+}
 
 pub const FEATURE_NAMES: [&str; NN_IN] = [
     "cpu_util",
@@ -170,6 +208,9 @@ pub struct SavedProfile {
     pub generation: u32,
     pub best_loss: f64,
     pub weights: NnWeights,
+    /// Optional per-regime specialized weights (v3+): `[IdleLight, InteractiveMixed, ComputeHeavy]`.
+    #[serde(default)]
+    pub regime_weights: Option<[NnWeights; 3]>,
 }
 
 fn default_version() -> u32 {
@@ -438,6 +479,16 @@ impl NnWeights {
     }
 
     pub fn save_profile(&self, path: &Path, generation: u32, best_loss: f64) -> Result<()> {
+        self.save_profile_with_regimes(path, generation, best_loss, None)
+    }
+
+    pub fn save_profile_with_regimes(
+        &self,
+        path: &Path,
+        generation: u32,
+        best_loss: f64,
+        regime_weights: Option<[NnWeights; 3]>,
+    ) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -447,6 +498,7 @@ impl NnWeights {
             generation,
             best_loss,
             weights: self.clone(),
+            regime_weights,
         };
         let json = serde_json::to_string_pretty(&prof)?;
         fs::write(path, json).with_context(|| format!("writing weights to {}", path.display()))
@@ -861,6 +913,96 @@ impl OnlineCmaEs {
     }
 }
 
+/// Multi-regime CMA-ES bank maintaining 3 independent `OnlineCmaEs` trainers
+/// (`IdleLight`, `InteractiveMixed`, `ComputeHeavy`) with 2-sample hysteresis
+/// so training on heavy compiles never overwrites idle/browsing weights.
+#[derive(Debug, Clone)]
+pub struct RegimeCmaBank {
+    trainers: [OnlineCmaEs; 3],
+    pub active_regime: WorkloadRegime,
+    pending_regime: Option<WorkloadRegime>,
+    pending_ticks: u8,
+}
+
+impl RegimeCmaBank {
+    pub fn new(initial: [NnWeights; 3], lat_budget_us: f64, seed: u64) -> Self {
+        let [w0, w1, w2] = initial;
+        Self {
+            trainers: [
+                OnlineCmaEs::new(w0, lat_budget_us, seed),
+                OnlineCmaEs::new(w1, lat_budget_us, seed.wrapping_add(0x1001)),
+                OnlineCmaEs::new(w2, lat_budget_us, seed.wrapping_add(0x2002)),
+            ],
+            active_regime: WorkloadRegime::IdleLight,
+            pending_regime: None,
+            pending_ticks: 0,
+        }
+    }
+
+    pub fn from_single(initial: NnWeights, lat_budget_us: f64, seed: u64) -> Self {
+        Self::new([initial.clone(), initial.clone(), initial], lat_budget_us, seed)
+    }
+
+    pub fn active(&self) -> &OnlineCmaEs {
+        &self.trainers[self.active_regime.index()]
+    }
+
+    pub fn active_mut(&mut self) -> &mut OnlineCmaEs {
+        &mut self.trainers[self.active_regime.index()]
+    }
+
+    /// Update active regime with 2-tick hysteresis; returns `Some(new_weights)` if regime switched.
+    pub fn observe_regime(&mut self, c0_active_pct: f64) -> Option<NnWeights> {
+        let detected = WorkloadRegime::classify(c0_active_pct);
+        if detected == self.active_regime {
+            self.pending_regime = None;
+            self.pending_ticks = 0;
+            return None;
+        }
+        if self.pending_regime == Some(detected) {
+            self.pending_ticks = self.pending_ticks.saturating_add(1);
+            if self.pending_ticks >= 2 {
+                self.active_regime = detected;
+                self.pending_regime = None;
+                self.pending_ticks = 0;
+                return Some(self.active().best_weights.clone());
+            }
+        } else {
+            self.pending_regime = Some(detected);
+            self.pending_ticks = 1;
+        }
+        None
+    }
+
+    pub fn set_lat_budget_us(&mut self, budget_us: f64) {
+        for t in &mut self.trainers {
+            t.lat_budget_us = budget_us;
+        }
+    }
+
+    pub fn total_generations(&self) -> u32 {
+        self.trainers.iter().map(|t| t.generation).sum()
+    }
+
+    pub fn best_weights_array(&self) -> [NnWeights; 3] {
+        [
+            self.trainers[0].best_weights.clone(),
+            self.trainers[1].best_weights.clone(),
+            self.trainers[2].best_weights.clone(),
+        ]
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let cur = self.active();
+        cur.best_weights.save_profile_with_regimes(
+            path,
+            self.total_generations(),
+            cur.best_loss,
+            Some(self.best_weights_array()),
+        )
+    }
+}
+
 /// Canonical synthetic workload scenarios for `wattdog inspect` and unit testing.
 pub fn canonical_scenarios() -> Vec<(&'static str, &'static str, [i32; NN_IN])> {
     vec![
@@ -1015,5 +1157,31 @@ mod tests {
         assert_eq!(v.len(), NN_PARAM_COUNT);
         let nn2 = NnWeights::from_vec(&v);
         assert_eq!(nn.to_vec(), nn2.to_vec());
+    }
+
+    #[test]
+    fn regime_bank_switches_with_hysteresis_and_preserves_independent_banks() {
+        let prior = NnWeights::energy_aware_prior();
+        let mut bank = RegimeCmaBank::from_single(prior, 2000.0, 99);
+        assert_eq!(bank.active_regime, WorkloadRegime::IdleLight);
+
+        // Single spike does not thrash regime
+        assert!(bank.observe_regime(65.0).is_none());
+        assert_eq!(bank.active_regime, WorkloadRegime::IdleLight);
+
+        // Second consecutive high-util sample transitions cleanly to ComputeHeavy
+        assert!(bank.observe_regime(65.0).is_some());
+        assert_eq!(bank.active_regime, WorkloadRegime::ComputeHeavy);
+
+        // Training in ComputeHeavy leaves IdleLight generation untouched
+        bank.active_mut().report_and_next(EvalMetrics {
+            avg_watts: 15.0,
+            p99_lat_us: 300.0,
+            guard_trips: 0,
+            c3_pct: 20.0,
+            active_util_frac: 0.7,
+        });
+        assert_eq!(bank.trainers[WorkloadRegime::IdleLight.index()].candidate_idx, 0);
+        assert_eq!(bank.trainers[WorkloadRegime::ComputeHeavy.index()].candidate_idx, 1);
     }
 }

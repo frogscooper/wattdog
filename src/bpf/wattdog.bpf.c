@@ -77,7 +77,9 @@ struct task_ctx {
     u64 ewma_sleep_ns;
     u64 last_slice_ns;
     u32 last_packed;
+    u32 last_quarantined;
     u32 sync_wake;
+    u32 pad;
 };
 
 struct {
@@ -94,6 +96,14 @@ struct {
     __type(key, u32);
     __type(value, struct wattdog_pid_stats);
 } pid_stats_map SEC(".maps");
+
+/* Explicit per-PID user policy overrides (0=normal, 1=force_quarantine, 2=exempt) */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 256);
+    __type(key, u32);
+    __type(value, u32);
+} pid_policy_map SEC(".maps");
 
 /* Global vtime tracker and approximate active CPU counter */
 static u64 vtime_now;
@@ -524,10 +534,16 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
     s32 pack_bias = 0;
     u64 slice_ns = SCX_SLICE_DFL;
     bool packed_decision = false;
+    bool quarantined_decision = false;
 
     if (ctrl && ctrl->nn_enabled) {
         u32 slot = ctrl->active_slot & 1;
         struct wattdog_nn_weights *w = bpf_map_lookup_elem(&nn_weights_map, &slot);
+        u32 pmin = clamp_u32(ctrl->perf_min, 64, SCX_CPUPERF_ONE);
+        u32 pmax = clamp_u32(ctrl->perf_max, pmin, SCX_CPUPERF_ONE);
+        u32 tgid = p->tgid;
+        u32 *pol_ptr = bpf_map_lookup_elem(&pid_policy_map, &tgid);
+        u32 pid_pol = pol_ptr ? *pol_ptr : WATTDOG_PID_POLICY_NORMAL;
 
         if (w) {
             s32 feat[WATTDOG_NN_IN];
@@ -536,16 +552,42 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             wattdog_nn_infer(w, feat, out);
 
             /* Map NN out[0] -> [perf_min .. perf_max] */
-            u32 pmin = clamp_u32(ctrl->perf_min, 64, SCX_CPUPERF_ONE);
-            u32 pmax = clamp_u32(ctrl->perf_max, pmin, SCX_CPUPERF_ONE);
             s32 raw_perf = clamp_s32(out[0] + 512, 0, 1024);
             perf_target = pmin + (((u32)raw_perf * (pmax - pmin)) >> 10);
             pack_bias = clamp_s32(out[1], -1024, 1024);
             slice_ns = map_nn_slice(ctrl, out[2]);
 
+            /* Chatty Background Quarantine:
+             * Detects non-sync, nice>=0 background pollers waking frequently (>65Hz) with
+             * tiny bursts (<1.5ms, <25% duty) — e.g. background Electron/web timers — and
+             * confines them to Core 0 (CPUs 0..1) so they stop waking sleeping C3/C6 cores. */
+            bool auto_chatty = ctrl->quarantine_enabled &&
+                pid_pol == WATTDOG_PID_POLICY_NORMAL &&
+                !(wake_flags & SCX_WAKE_SYNC) &&
+                p->scx.weight <= 100 &&
+                tctx &&
+                tctx->ewma_sleep_ns > 0 &&
+                tctx->ewma_sleep_ns < 15000000ULL &&
+                tctx->ewma_run_ns > 0 &&
+                tctx->ewma_run_ns < 1500000ULL &&
+                feat[3] < 256;
+
+            if (pid_pol == WATTDOG_PID_POLICY_QUARANTINE || auto_chatty) {
+                quarantined_decision = true;
+                pack_bias = 1024;
+                perf_target = pmin;
+                if (ctrl->slice_max_ns > 0)
+                    slice_ns = ctrl->slice_max_ns;
+            } else if (pid_pol == WATTDOG_PID_POLICY_EXEMPT) {
+                pack_bias = -1024;
+                if (perf_target < pmax)
+                    perf_target = pmax;
+            }
+
             /* Hard no-throttle safety guardrail: if recent latency exceeds budget, force boost + spread + short slice */
             u64 guard_us = ctrl->lat_guard_ns >> 10;
             if (prev_st && guard_us > 0 && prev_st->ewma_lat_us > guard_us) {
+                quarantined_decision = false;
                 perf_target = SCX_CPUPERF_ONE;
                 pack_bias = -1024;
                 slice_ns = ctrl->slice_min_ns > 0 ? ctrl->slice_min_ns : 1500000ULL;
@@ -556,14 +598,24 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             record_nn_xray(st, feat, out, slice_ns);
         }
 
-        /* Execute the NN's pack-vs-spread routing decision (with Soft Core Parking when active_cpu_cap > 0) */
+        /* Execute routing: Quarantine (Core 0), Soft Core-Parking Pack, or Latency-First Spread */
         s32 qlen = scx_bpf_dsq_nr_queued(SHARED_DSQ);
         u32 cap = ctrl->active_cpu_cap;
         bool lat_calm = !prev_st || ctrl->lat_guard_ns == 0 ||
             prev_st->ewma_lat_us < ((ctrl->lat_guard_ns >> 10) >> 1);
         bool force_endurance_pack = (cap > 0 && qlen < 3 && lat_calm && pack_bias > -384);
 
-        if ((pack_bias > 0 && qlen < 4) || force_endurance_pack) {
+        if (quarantined_decision && qlen < 4) {
+            bool kept_in_cap = false;
+            u32 qcap = ctrl->nr_cpus >= 2 ? 2 : 1;
+            cpu = pick_packed_cpu(p, prev_cpu, ctrl->nr_cpus, qcap, &is_idle, &kept_in_cap);
+            packed_decision = true;
+            if (st) {
+                st->quarantined++;
+                if (kept_in_cap)
+                    st->parked_saves++;
+            }
+        } else if ((pack_bias > 0 && qlen < 4) || force_endurance_pack) {
             bool kept_in_cap = false;
             cpu = pick_packed_cpu(p, prev_cpu, ctrl->nr_cpus, cap, &is_idle, &kept_in_cap);
             packed_decision = true;
@@ -579,6 +631,7 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
 
     if (tctx) {
         tctx->last_packed = packed_decision ? 1 : 0;
+        tctx->last_quarantined = quarantined_decision ? 1 : 0;
         tctx->last_slice_ns = slice_ns;
     }
 
@@ -710,6 +763,8 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
             init.packed_cnt = 1;
         else
             init.spread_cnt = 1;
+        if (tctx && tctx->last_quarantined)
+            init.quarantined_cnt = 1;
         bpf_map_update_elem(&pid_stats_map, &pid, &init, BPF_ANY);
     } else {
         __sync_fetch_and_add(&ps->wakeups, 1);
@@ -719,6 +774,8 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
             __sync_fetch_and_add(&ps->packed_cnt, 1);
         else
             __sync_fetch_and_add(&ps->spread_cnt, 1);
+        if (tctx && tctx->last_quarantined)
+            __sync_fetch_and_add(&ps->quarantined_cnt, 1);
     }
 }
 

@@ -29,6 +29,7 @@ pub enum TweakCategory {
     Gpu,
     Display,
     Wifi,
+    Bluetooth,
     Pcie,
     Usb,
     Audio,
@@ -44,6 +45,7 @@ impl TweakCategory {
             Self::Gpu => "GPU",
             Self::Display => "DISP",
             Self::Wifi => "WIFI",
+            Self::Bluetooth => "BT",
             Self::Pcie => "PCIe",
             Self::Usb => "USB",
             Self::Audio => "AUDIO",
@@ -402,6 +404,39 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
         }
     }
 
+    // 8b. Idle Bluetooth radio soft-block (ONLY when ZERO BT devices are connected!)
+    if endurance {
+        if let Some((rfkill_path, rf_name, is_blocked)) = detect_primary_bluetooth_rfkill() {
+            let has_connected = bluetooth_has_connected_devices();
+            tweaks.push(HardwareTweak {
+                id: format!("bt-idle-{rf_name}"),
+                category: TweakCategory::Bluetooth,
+                label: format!("Idle Bluetooth radio ({rf_name})"),
+                path: rfkill_path,
+                is_optimal: is_blocked || has_connected,
+                current: if is_blocked {
+                    "off".into()
+                } else if has_connected {
+                    "in-use".into()
+                } else {
+                    "on (idle)".into()
+                },
+                target: if has_connected {
+                    "on".into()
+                } else {
+                    "off".into()
+                },
+                safe: !has_connected,
+                note: if has_connected {
+                    "Active Bluetooth device connected — protected from power-off".into()
+                } else {
+                    "Soft-blocks idle Bluetooth radio when 0 devices are connected (~0.3-0.6W)"
+                        .into()
+                },
+            });
+        }
+    }
+
     // 9. PCIe ASPM policy
     let aspm_path = PathBuf::from("/sys/module/pcie_aspm/parameters/policy");
     if let Some(raw) = read_trimmed(aspm_path.to_string_lossy().as_ref()) {
@@ -650,6 +685,60 @@ fn set_wifi_power_save(iface: &str, state: &str) -> Result<(), String> {
     }
 }
 
+/// Discover primary Bluetooth rfkill soft-block path (vendor-agnostic across all BT chipsets).
+fn detect_primary_bluetooth_rfkill() -> Option<(PathBuf, String, bool)> {
+    let entries = fs::read_dir("/sys/class/rfkill").ok()?;
+    let mut best: Option<(PathBuf, String, bool)> = None;
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if read_trimmed(p.join("type").to_string_lossy().as_ref()).as_deref() != Some("bluetooth") {
+            continue;
+        }
+        let soft_path = p.join("soft");
+        let Some(soft_val) = read_trimmed(soft_path.to_string_lossy().as_ref()) else {
+            continue;
+        };
+        let name = read_trimmed(p.join("name").to_string_lossy().as_ref())
+            .unwrap_or_else(|| p.file_name().unwrap_or_default().to_string_lossy().to_string());
+        let is_blocked = soft_val == "1";
+        // Prefer hci0 over vendor ACPI switch if both exist
+        if name.starts_with("hci") {
+            return Some((soft_path, name, is_blocked));
+        }
+        if best.is_none() {
+            best = Some((soft_path, name, is_blocked));
+        }
+    }
+    best
+}
+
+/// Returns true if ANY Bluetooth device is actively connected (checks kernel sysfs ACL links first,
+/// then falls back to `bluetoothctl devices Connected`).
+fn bluetooth_has_connected_devices() -> bool {
+    if let Ok(entries) = fs::read_dir("/sys/class/bluetooth") {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            // Active ACL/SCO/LE links show up as `hci0:256`, `hci0:3585`, etc.
+            if name.contains(':') {
+                return true;
+            }
+        }
+    }
+    if let Ok(out) = Command::new("bluetoothctl")
+        .args(["devices", "Connected"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.lines().any(|l| l.trim_start().starts_with("Device ")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn load_or_empty_snapshot(snapshot_path: &Path) -> TweakSnapshot {
     if snapshot_path.exists() {
         if let Ok(text) = fs::read_to_string(snapshot_path) {
@@ -715,6 +804,18 @@ fn apply_one_internal(tw: &HardwareTweak, snapshot: &mut TweakSnapshot) -> Resul
         let key = format!("iw:{iface}");
         snapshot.values.entry(key).or_insert(tw.current.clone());
         return set_wifi_power_save(iface, &tw.target);
+    }
+    if tw.id.starts_with("bt-idle-") {
+        let key = tw.path.to_string_lossy().to_string();
+        let prev = read_trimmed(&key).unwrap_or_else(|| "0".into());
+        let raw = if tw.target == "off" { "1" } else { "0" };
+        return match fs::write(&tw.path, format!("{raw}\n")) {
+            Ok(()) => {
+                snapshot.values.entry(key).or_insert(prev);
+                Ok(())
+            }
+            Err(e) => Err(format!("{}: {e}", tw.id)),
+        };
     }
 
     let key = tw.path.to_string_lossy().to_string();

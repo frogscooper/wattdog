@@ -123,6 +123,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             slice_max_us: smax,
             power_pressure: pwr_press,
             active_cpu_cap: cpu_cap,
+            quarantine_enabled: true,
             nn_enabled: true,
         };
         let mut sched =
@@ -216,6 +217,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 slice_max_us: smax,
                 power_pressure: pwr_press,
                 active_cpu_cap: cpu_cap,
+                quarantine_enabled: true,
                 nn_enabled: true,
             };
             let mut sched =

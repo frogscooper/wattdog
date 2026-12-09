@@ -21,6 +21,11 @@ typedef int64_t s64;
 #define WATTDOG_COMM_LEN    16
 #define WATTDOG_PID_MAX     512
 
+/* Per-PID explicit policy flags for pid_policy_map */
+#define WATTDOG_PID_POLICY_NORMAL     0
+#define WATTDOG_PID_POLICY_QUARANTINE 1
+#define WATTDOG_PID_POLICY_EXEMPT     2
+
 /*
  * Quantized Q10 fixed-point MLP: 10 -> 16 (branchless ReLU) -> 3
  * Total parameters: 10*16 + 16 + 16*3 + 3 = 227 s32 weights.
@@ -51,15 +56,17 @@ struct wattdog_cpu_topo {
 struct wattdog_nn_ctrl {
     u32 active_slot;
     u32 nn_enabled;
-    u32 perf_min;        /* Minimum SCX cpuperf target [64..1024] */
-    u32 perf_max;        /* Maximum SCX cpuperf target [64..1024] */
-    u64 lat_guard_ns;    /* Hard latency guardrail; exceeds -> force boost + spread */
-    u64 slice_min_ns;    /* Minimum dynamic timeslice in ns */
-    u64 slice_max_ns;    /* Maximum dynamic timeslice in ns */
-    u32 power_pressure;  /* Live AC/Battery + thermal pressure [0..1024] */
-    u32 active_cpu_cap;  /* Soft core-parking ceiling (0 = unlimited; e.g. 4 = pack onto CPUs 0..3) */
-    u32 generation;      /* Online CMA-ES generation counter */
-    u32 nr_cpus;         /* Online CPU count */
+    u32 perf_min;           /* Minimum SCX cpuperf target [64..1024] */
+    u32 perf_max;           /* Maximum SCX cpuperf target [64..1024] */
+    u64 lat_guard_ns;       /* Hard latency guardrail; exceeds -> force boost + spread */
+    u64 slice_min_ns;       /* Minimum dynamic timeslice in ns */
+    u64 slice_max_ns;       /* Maximum dynamic timeslice in ns */
+    u32 power_pressure;     /* Live AC/Battery + thermal pressure [0..1024] */
+    u32 active_cpu_cap;     /* Soft core-parking ceiling (0 = unlimited) */
+    u32 quarantine_enabled; /* Auto-quarantine chatty low-duty background pollers onto Core 0 */
+    u32 generation;         /* Online CMA-ES generation counter */
+    u32 nr_cpus;            /* Online CPU count */
+    u32 pad;
 };
 
 /*
@@ -70,6 +77,7 @@ struct wattdog_cpu_stats {
     u64 packed;
     u64 spread;
     u64 parked_saves;    /* Wakeups kept inside active_cpu_cap without waking deep-C3 cores */
+    u64 quarantined;     /* Chatty background pollers confined to Core 0 */
     u64 nn_inferences;
     u64 perf_sum;
     u64 perf_samples;
@@ -103,6 +111,7 @@ struct wattdog_pid_stats {
     u64 max_lat_ns;
     u64 packed_cnt;
     u64 spread_cnt;
+    u64 quarantined_cnt;
 };
 
 #endif /* __WATTDOG_INTF_H */
