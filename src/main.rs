@@ -280,13 +280,16 @@ pub fn demote_pid_os(pid: u32) -> Result<()> {
 
 pub fn undemote_pid_os(pid: u32) -> Result<()> {
     let param = libc::sched_param { sched_priority: 0 };
-    let _ = unsafe { libc::sched_setscheduler(pid as libc::pid_t, libc::SCHED_OTHER, &param) };
-    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 0) };
-    if rc != 0 {
-        bail!(
-            "setpriority(pid={pid}, 0) failed: {}",
-            std::io::Error::last_os_error()
-        );
+    let rc_sched = unsafe { libc::sched_setscheduler(pid as libc::pid_t, libc::SCHED_OTHER, &param) };
+    let rc_prio = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 0) };
+    if rc_sched != 0 || rc_prio != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EPERM) || err.raw_os_error() == Some(libc::EACCES) {
+            bail!(
+                "restoring PID {pid} from SCHED_IDLE / nice +19 requires CAP_SYS_NICE — run: sudo wattdog undemote {pid}"
+            );
+        }
+        bail!("restoring PID {pid} failed: {err}");
     }
     Ok(())
 }
