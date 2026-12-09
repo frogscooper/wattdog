@@ -318,6 +318,7 @@ pub fn demote_pid_os(pid: u32) -> Result<()> {
     }
     let param = libc::sched_param { sched_priority: 0 };
     let _ = unsafe { libc::sched_setscheduler(pid as libc::pid_t, libc::SCHED_IDLE, &param) };
+    let _ = config::set_process_timerslack_ns(pid, config::QUARANTINE_TIMER_SLACK_NS);
     Ok(())
 }
 
@@ -325,6 +326,7 @@ pub fn undemote_pid_os(pid: u32) -> Result<()> {
     let param = libc::sched_param { sched_priority: 0 };
     let rc_sched = unsafe { libc::sched_setscheduler(pid as libc::pid_t, libc::SCHED_OTHER, &param) };
     let rc_prio = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 0) };
+    let _ = config::restore_process_timerslack(pid);
     if rc_sched != 0 || rc_prio != 0 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EPERM) || err.raw_os_error() == Some(libc::EACCES) {

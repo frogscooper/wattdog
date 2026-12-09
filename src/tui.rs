@@ -99,6 +99,7 @@ struct AppState {
     heavy_app_active: Option<String>,
     lat_budget_us: u64,
     topology: Vec<CpuTopologyEntry>,
+    calibrated_knee_mhz: Option<u32>,
 
     watt_history: Vec<u64>, // centiwatts for Sparkline
     watt_min: f64,
@@ -184,6 +185,7 @@ pub fn run_tui(
     let mut dvfs =
         DynamicDvfsController::with_options(nn_attached, true, opts.guided_dvfs, opts.auto_hz);
     dvfs.set_calibrated_knee_pct(opts.calibrated_knee_pct);
+    let calibrated_knee_mhz = dvfs.status.calibrated_knee_mhz;
     let mut app_sync = AppPolicySync::new(&opts.config);
     let initial_heavy = app_sync.sync(sched.as_mut());
     if nn_attached {
@@ -213,6 +215,7 @@ pub fn run_tui(
         heavy_app_active: initial_heavy,
         lat_budget_us: opts.lat_budget_us,
         topology,
+        calibrated_knee_mhz,
         watt_history: Vec::with_capacity(120),
         watt_min: f64::INFINITY,
         watt_max: 0.0,
@@ -1335,7 +1338,7 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
     f.render_widget(table, bottom[1]);
 }
 
-/// Tab 2: Live Per-Core Neural Heatmap + 10->16->3 Neural Network Brain X-Ray
+/// Tab 2: Live Per-Core Neural Heatmap (with CPPC ★ Golden Cores & V²·f Knee) + 18->20->4+skip NN X-Ray
 fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -1345,6 +1348,9 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
     // Top: Per-Core Matrix (2 columns if >= 8 CPUs)
     let nr = s.topology.len().max(s.hw.per_cpu_freq_mhz.len());
     let mid = nr.div_ceil(2);
+    let max_pref = s.topology.iter().map(|t| t.prefcore_rank).max().unwrap_or(0);
+    let min_pref = s.topology.iter().map(|t| t.prefcore_rank).min().unwrap_or(0);
+    let has_pref_tiers = max_pref > min_pref;
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -1358,6 +1364,8 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
             let kcpu = s.kstats.per_cpu.get(cpu);
             let core_id = topo.map(|t| t.core_id).unwrap_or(cpu as u32);
             let sib = topo.map(|t| t.smt_sibling).unwrap_or(-1);
+            let is_golden = has_pref_tiers
+                && topo.map(|t| t.prefcore_rank == max_pref).unwrap_or(false);
 
             let (dot, dot_col, util, perf_s, bias_s, lat_s) = if let Some(kc) = kcpu {
                 let d = if kc.is_busy { "●" } else { "○" };
@@ -1404,8 +1412,15 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
                 format!("P{core_id:02}")
             };
 
+            let star_span = if is_golden {
+                Span::styled("★", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+            } else {
+                Span::raw(" ")
+            };
+
             lines.push(Line::from(vec![
-                Span::styled(format!("{dot} "), Style::default().fg(dot_col)),
+                Span::styled(format!("{dot}"), Style::default().fg(dot_col)),
+                star_span,
                 Span::raw(format!("cpu{cpu:02}({sib_tag}) ")),
                 Span::styled(bar_str(util, 10), Style::default().fg(bar_col)),
                 Span::raw(format!(" {:4.0}MHz ", mhz)),
@@ -1421,10 +1436,15 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
                 Span::raw(lat_s),
             ]));
         }
+        let knee_tag = s
+            .calibrated_knee_mhz
+            .map(|m| format!(" · Knee {m}MHz"))
+            .unwrap_or_default();
+        let star_tag = if has_pref_tiers { " · ★Golden" } else { "" };
         let title = if panel_idx == 0 {
-            format!(" Per-Core Neural Matrix (CPUs 0..{}) ", mid.saturating_sub(1))
+            format!(" Per-Core Matrix (0..{}{star_tag}) ", mid.saturating_sub(1))
         } else {
-            format!(" Per-Core Neural Matrix (CPUs {mid}..{}) ", nr.saturating_sub(1))
+            format!(" Per-Core Matrix ({mid}..{}{knee_tag}) ", nr.saturating_sub(1))
         };
         f.render_widget(
             Paragraph::new(lines).block(Block::default().title(title).borders(Borders::ALL)),
@@ -1470,20 +1490,31 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
 
     let detail = s.active_weights.infer_detailed(feat);
 
-    // 18 Q10 inputs rendered cleanly in 2 compact columns of 9
+    // 18 Q10 inputs rendered cleanly in 2 compact columns of 9 (with ▲/▼ arrows for velocity inputs!)
     let mut feat_lines = Vec::with_capacity(9);
     for row_idx in 0..9 {
         let a = row_idx;
         let b = row_idx + 9;
         let pa = (feat[a] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
         let pb = (feat[b] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
+        let (b_val_str, b_val_col) = if b >= 16 {
+            if feat[b] > 560 {
+                (format!("▲{:3}", feat[b]), Color::LightRed)
+            } else if feat[b] < 464 {
+                (format!("▼{:3}", feat[b]), Color::LightGreen)
+            } else {
+                (format!("─{:3}", feat[b]), Color::Cyan)
+            }
+        } else {
+            (format!("{:4}", feat[b]), Color::Reset)
+        };
         feat_lines.push(Line::from(vec![
             Span::styled(format!("{:<10}", FEATURE_NAMES[a]), Style::default().fg(Color::Cyan)),
             Span::styled(bar_str(pa, 6), Style::default().fg(Color::Yellow)),
             Span::raw(format!(" {:4} │ ", feat[a])),
             Span::styled(format!("{:<10}", FEATURE_NAMES[b]), Style::default().fg(Color::Cyan)),
             Span::styled(bar_str(pb, 6), Style::default().fg(Color::Yellow)),
-            Span::raw(format!(" {:4}", feat[b])),
+            Span::styled(format!(" {b_val_str}"), Style::default().fg(b_val_col)),
         ]));
     }
     let feat_title = if s.nn_attached {

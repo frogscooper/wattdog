@@ -187,14 +187,46 @@ impl WattdogConfig {
     }
 }
 
+/// Default timer coalescing slack applied to quarantined/demoted noisy background apps
+/// (25 ms lets Linux's timer wheel align Electron/chat/telemetry wakeups into shared bursts
+/// so sleeping CPU cores stay uninterrupted in deep C3/C6).
+pub const QUARANTINE_TIMER_SLACK_NS: u64 = 25_000_000;
+
+/// Coalesce timers across every thread of `pid` by writing `/proc/<pid>/task/<tid>/timerslack_ns`.
+/// Returns how many threads were updated (gracefully returns 0 if permissions/procfs unavailable).
+pub fn set_process_timerslack_ns(pid: u32, slack_ns: u64) -> usize {
+    let val = slack_ns.to_string();
+    let mut updated = 0usize;
+    let task_dir = format!("/proc/{pid}/task");
+    if let Ok(entries) = fs::read_dir(&task_dir) {
+        for e in entries.flatten() {
+            let p = e.path().join("timerslack_ns");
+            if fs::write(&p, &val).is_ok() {
+                updated += 1;
+            }
+        }
+    }
+    if updated == 0 && fs::write(format!("/proc/{pid}/timerslack_ns"), &val).is_ok() {
+        updated = 1;
+    }
+    updated
+}
+
+/// Restore every thread of `pid` back to the Linux kernel's default 50 µs timer slack (`0` resets).
+pub fn restore_process_timerslack(pid: u32) -> usize {
+    set_process_timerslack_ns(pid, 0)
+}
+
 /// Lightweight `/proc/<pid>/comm` matcher that syncs user `exempt_apps` & `quarantine_apps`
-/// into the kernel `pid_policy_map` and detects active heavy games/builds.
+/// into the kernel `pid_policy_map`, applies reversible timer-slack coalescing to quarantined
+/// noisy pollers, and detects active heavy games/builds.
 pub struct AppPolicySync {
     exempt_lower: Vec<String>,
     quarantine_lower: Vec<String>,
     heavy_lower: Vec<String>,
     auto_boost: bool,
     applied: HashMap<u32, PidPolicy>,
+    coalesced_pids: HashSet<u32>,
     pub heavy_app_active: Option<String>,
 }
 
@@ -214,8 +246,14 @@ impl AppPolicySync {
                 .collect(),
             auto_boost: cfg.auto_boost_heavy_apps,
             applied: HashMap::new(),
+            coalesced_pids: HashSet::new(),
             heavy_app_active: None,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn coalesced_count(&self) -> usize {
+        self.coalesced_pids.len()
     }
 
     /// Scan `/proc/*/comm` (~0.3ms), update `pid_policy_map` for newly matched/exited PIDs,
@@ -262,7 +300,7 @@ impl AppPolicySync {
         }
 
         if let Some(s) = sched {
-            // Remove exited or no-longer-matching PIDs from kernel map
+            // Remove exited or no-longer-matching PIDs from kernel map & restore timer slack
             let stale: Vec<u32> = self
                 .applied
                 .keys()
@@ -272,12 +310,22 @@ impl AppPolicySync {
             for pid in stale {
                 let _ = s.set_pid_policy(pid, PidPolicy::Normal);
                 self.applied.remove(&pid);
+                if self.coalesced_pids.remove(&pid) && seen_pids.contains(&pid) {
+                    let _ = restore_process_timerslack(pid);
+                }
             }
-            // Push new/changed policies
+            // Push new/changed policies and coalesce timers on quarantined background apps
             for (pid, pol) in desired {
                 if self.applied.get(&pid) != Some(&pol) {
                     if s.set_pid_policy(pid, pol).is_ok() {
                         self.applied.insert(pid, pol);
+                    }
+                    if pol == PidPolicy::Quarantine {
+                        if set_process_timerslack_ns(pid, QUARANTINE_TIMER_SLACK_NS) > 0 {
+                            self.coalesced_pids.insert(pid);
+                        }
+                    } else if self.coalesced_pids.remove(&pid) {
+                        let _ = restore_process_timerslack(pid);
                     }
                 }
             }
@@ -285,5 +333,44 @@ impl AppPolicySync {
 
         self.heavy_app_active = active_heavy.clone();
         active_heavy
+    }
+}
+
+impl Drop for AppPolicySync {
+    fn drop(&mut self) {
+        for pid in self.coalesced_pids.drain() {
+            let _ = restore_process_timerslack(pid);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timerslack_roundtrip_on_current_process() {
+        let pid = std::process::id();
+        let before = fs::read_to_string(format!("/proc/{pid}/timerslack_ns"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let Some(orig) = before else {
+            return; // skip cleanly on systems without procfs timerslack_ns
+        };
+        let n = set_process_timerslack_ns(pid, QUARANTINE_TIMER_SLACK_NS);
+        assert!(n >= 1, "expected at least 1 thread updated");
+        let after = fs::read_to_string(format!("/proc/{pid}/timerslack_ns"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(after, QUARANTINE_TIMER_SLACK_NS);
+        let _ = set_process_timerslack_ns(pid, orig);
+        let restored = fs::read_to_string(format!("/proc/{pid}/timerslack_ns"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(restored, orig);
     }
 }

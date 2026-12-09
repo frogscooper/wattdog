@@ -26,6 +26,8 @@ pub struct DynamicDvfsStatus {
     pub abm_level: Option<u8>,
     pub hz_downshifted: bool,
     pub thermal_cap_mhz: Option<u32>,
+    pub calibrated_knee_mhz: Option<u32>,
+    pub anchor_cpus: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +171,11 @@ impl DynamicDvfsController {
     /// measured by `wattdog train` on this exact CPU.
     pub fn set_calibrated_knee_pct(&mut self, pct: Option<f64>) {
         self.calibrated_knee_pct = pct.map(|p| p.clamp(0.45, 0.95));
+        self.status.calibrated_knee_mhz = self.calibrated_knee_pct.map(|p| {
+            let raw = (self.hw_max_khz as f64 * p).round() as u64;
+            (((raw / 100_000) * 100_000) / 1000) as u32
+        });
+        self.status.anchor_cpus = self.anchor_cpus.clone();
     }
 
     /// Temporarily force all CPUs to a specific fraction of `hw_max_khz` (with balanced
@@ -543,6 +550,10 @@ impl DynamicDvfsController {
             }
         }
 
+        let calibrated_knee_mhz = self.calibrated_knee_pct.map(|p| {
+            let raw = (self.hw_max_khz as f64 * p).round() as u64;
+            (((raw / 100_000) * 100_000) / 1000) as u32
+        });
         self.status = DynamicDvfsStatus {
             active: true,
             guided_in_kernel: self.status.guided_in_kernel,
@@ -556,6 +567,8 @@ impl DynamicDvfsController {
             abm_level: self.last_abm,
             hz_downshifted: self.hz_restore.is_some(),
             thermal_cap_mhz: thermal_cap_khz.map(|k| (k / 1000) as u32),
+            calibrated_knee_mhz,
+            anchor_cpus: self.anchor_cpus.clone(),
         };
     }
 

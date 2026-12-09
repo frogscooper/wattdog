@@ -830,6 +830,7 @@ static __always_inline s32 pick_spread_cpu(
     s32 prev_cpu,
     u64 wake_flags,
     u32 nr_cpus,
+    u32 nr_llcs,
     bool has_hybrid,
     bool skip_prev_fastpath,
     bool *is_idle)
@@ -857,6 +858,27 @@ static __always_inline s32 pick_spread_cpu(
             struct wattdog_cpu_topo *topo = get_cpu_topo(c);
             if (!topo || topo->capacity < 896)
                 break; /* pack_order is sorted by capacity ASC -> reached E-cores */
+            struct cpu_rt_state *sst = get_cpu_state(topo->smt_sibling);
+            if ((!sst || !sst->is_busy) &&
+                bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
+                scx_bpf_test_and_clear_cpu_idle(c)) {
+                *is_idle = true;
+                return c;
+            }
+        }
+    } else if (nr_llcs > 1 && prev_topo) {
+        /* Multi-CCD / Multi-Socket L3-locality pass: pick a clean idle physical core in
+         * prev_cpu's home LLC first (keeps 32-96MB L3 cache hot!) before spilling cross-CCD. */
+        s32 prev_llc = prev_topo->llc_id;
+        u32 limit = nr_cpus > MAX_PACK_SCAN ? MAX_PACK_SCAN : nr_cpus;
+        u32 k;
+        bpf_for(k, 0, limit) {
+            s32 c = get_pack_cpu(k);
+            if (c < 0 || (u32)c >= nr_cpus)
+                continue;
+            struct wattdog_cpu_topo *topo = get_cpu_topo(c);
+            if (!topo || topo->llc_id != prev_llc)
+                continue;
             struct cpu_rt_state *sst = get_cpu_state(topo->smt_sibling);
             if ((!sst || !sst->is_busy) &&
                 bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
@@ -1131,7 +1153,7 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
                 }
             } else {
                 cpu = pick_spread_cpu(
-                    p, prev_cpu, wake_flags, ctrl->nr_cpus,
+                    p, prev_cpu, wake_flags, ctrl->nr_cpus, ctrl->nr_llcs,
                     ctrl->has_hybrid_cores != 0, fresh_parallel, &is_idle);
                 packed_decision = false;
             }
