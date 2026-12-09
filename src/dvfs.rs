@@ -42,12 +42,15 @@ pub struct DynamicDvfsController {
     cpu_dirs: Vec<PathBuf>,
     abm_paths: Vec<PathBuf>,
     gpu_dpm_paths: Vec<PathBuf>,
+    gpu_lvl_paths: Vec<PathBuf>,
     hz_restore: Option<DisplayHzRestore>,
+    blur_disabled: bool,
     last_epp: String,
     last_boost: Option<bool>,
     last_platform: String,
     last_abm: Option<u8>,
     last_dpm: String,
+    last_gpu_lvl: String,
     last_battery_state: Option<bool>,
     calm_streak: u8,
     pub status: DynamicDvfsStatus,
@@ -85,7 +88,7 @@ impl DynamicDvfsController {
             cpu_dirs = dirs;
         }
 
-        let (abm_paths, gpu_dpm_paths) = discover_drm_power_paths();
+        let (abm_paths, gpu_dpm_paths, gpu_lvl_paths) = discover_drm_power_paths();
 
         let mut ctrl = Self {
             enabled,
@@ -96,12 +99,15 @@ impl DynamicDvfsController {
             cpu_dirs,
             abm_paths,
             gpu_dpm_paths,
+            gpu_lvl_paths,
             hz_restore: None,
+            blur_disabled: false,
             last_epp: String::new(),
             last_boost: None,
             last_platform: String::new(),
             last_abm: None,
             last_dpm: String::new(),
+            last_gpu_lvl: String::new(),
             last_battery_state: None,
             calm_streak: 0,
             status: DynamicDvfsStatus {
@@ -215,11 +221,21 @@ impl DynamicDvfsController {
                     "teo",
                 );
                 let _ = self.write_tracked(Path::new("/proc/sys/vm/laptop_mode"), "5");
+                let _ = self.write_tracked(Path::new("/proc/sys/vm/stat_interval"), "15");
                 if self.auto_hz && self.hz_restore.is_none() {
                     self.hz_restore = try_downshift_internal_panel_60hz();
                 }
-            } else if let Some(rest) = self.hz_restore.take() {
-                restore_panel_hz(&rest);
+                if !self.blur_disabled && profile == PowerProfile::Endurance {
+                    self.blur_disabled = try_disable_hyprland_blur();
+                }
+            } else {
+                if let Some(rest) = self.hz_restore.take() {
+                    restore_panel_hz(&rest);
+                }
+                if self.blur_disabled {
+                    restore_hyprland_blur();
+                    self.blur_disabled = false;
+                }
             }
         }
 
@@ -324,6 +340,18 @@ impl DynamicDvfsController {
                 self.last_dpm = desired_dpm.to_string();
             }
         }
+        let desired_gpu_lvl = if effective == PowerProfile::Endurance
+            || (effective == PowerProfile::Eco && sustained_calm)
+        {
+            "low"
+        } else {
+            "auto"
+        };
+        if desired_gpu_lvl != self.last_gpu_lvl {
+            if self.apply_gpu_lvl(desired_gpu_lvl) {
+                self.last_gpu_lvl = desired_gpu_lvl.to_string();
+            }
+        }
 
         self.status = DynamicDvfsStatus {
             active: true,
@@ -412,6 +440,16 @@ impl DynamicDvfsController {
         ok
     }
 
+    fn apply_gpu_lvl(&mut self, level: &str) -> bool {
+        let mut ok = false;
+        for p in self.gpu_lvl_paths.clone() {
+            if self.write_tracked(&p, level).is_ok() {
+                ok = true;
+            }
+        }
+        ok
+    }
+
     fn write_tracked(&mut self, path: &Path, val: &str) -> std::io::Result<()> {
         if !self.originals.contains_key(path) {
             if let Some(prev) = read_trimmed(path.to_string_lossy().as_ref()) {
@@ -429,6 +467,10 @@ impl Drop for DynamicDvfsController {
         }
         if let Some(rest) = self.hz_restore.take() {
             restore_panel_hz(&rest);
+        }
+        if self.blur_disabled {
+            restore_hyprland_blur();
+            self.blur_disabled = false;
         }
         if self.originals.is_empty() {
             return;
@@ -589,11 +631,12 @@ fn restore_panel_hz(rest: &DisplayHzRestore) {
     }
 }
 
-fn discover_drm_power_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn discover_drm_power_paths() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let mut abm = Vec::new();
     let mut dpm = Vec::new();
+    let mut lvl = Vec::new();
     let Ok(entries) = fs::read_dir("/sys/class/drm") else {
-        return (abm, dpm);
+        return (abm, dpm, lvl);
     };
     for e in entries.flatten() {
         let p = e.path();
@@ -608,6 +651,10 @@ fn discover_drm_power_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
             if dp.exists() {
                 dpm.push(dp);
             }
+            let lp = p.join("device/power_dpm_force_performance_level");
+            if lp.exists() {
+                lvl.push(lp);
+            }
         } else if name.contains("eDP") {
             let ap = p.join("amdgpu/panel_power_savings");
             if ap.exists() {
@@ -617,5 +664,33 @@ fn discover_drm_power_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
     }
     abm.sort();
     dpm.sort();
-    (abm, dpm)
+    lvl.sort();
+    (abm, dpm, lvl)
+}
+
+fn try_disable_hyprland_blur() -> bool {
+    let Ok(out) = Command::new("hyprctl")
+        .args(["getoption", "decoration:blur:enabled"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !text.contains("int: 1") && !text.contains("bool: true") {
+        return false;
+    }
+    Command::new("hyprctl")
+        .args(["keyword", "decoration:blur:enabled", "false"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn restore_hyprland_blur() {
+    let _ = Command::new("hyprctl")
+        .args(["keyword", "decoration:blur:enabled", "true"])
+        .status();
 }

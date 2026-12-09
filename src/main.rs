@@ -30,8 +30,8 @@ use crate::nn::{
     NN_HIDDEN, NN_IN, NN_OUT, NN_PARAM_COUNT,
 };
 use crate::optimize::{
-    apply_safe_tweaks_for_mode, audit_hardware_for_mode, default_snapshot_path,
-    generate_systemd_export, restore_snapshot, HardwareTweak, OptimizeMode,
+    apply_safe_tweaks_for_mode, audit_hardware_for_mode, boot_cmdline_tips, default_snapshot_path,
+    generate_systemd_export, park_smt_siblings, restore_snapshot, HardwareTweak, OptimizeMode,
 };
 use crate::scheduler::{SchedulerConfig, WattdogScheduler};
 use crate::telemetry::{resolve_config_dir, HardwareSnapshot, TelemetryReader};
@@ -164,6 +164,10 @@ enum Commands {
         /// Also attach the in-kernel sched_ext NN in Endurance mode (soft core-parking + chatty quarantine)
         #[arg(long)]
         run: bool,
+
+        /// Also offline secondary SMT sibling threads to cut per-CPU timer/RCU interrupts by ~50% (reversible via `--restore`)
+        #[arg(long)]
+        park_smt: bool,
 
         /// Skip before/after Watt verification (apply immediately)
         #[arg(long)]
@@ -434,27 +438,27 @@ fn main() -> Result<()> {
                     .projected_hours
                     .map(|h| format!(" ──► {h:.1}h remaining"))
                     .unwrap_or_default();
+                let bl_s = hw
+                    .backlight_pct
+                    .map(|b| format!("Backlight {b:.0}%"))
+                    .unwrap_or_else(|| "Backlight n/a".into());
+                let wifi_s = hw
+                    .wifi_power_save
+                    .map(|on| format!("Wi-Fi PS {}", if on { "on" } else { "off" }))
+                    .unwrap_or_else(|| "Wi-Fi n/a".into());
                 println!("Whole System (BAT0): {:.2} W{rem_s}", sys_w);
-                if let Some(cpu_w) = hw.primary_watts {
+                if let Some(cpu_w) = hw.rapl.package_w {
                     let cpu_pct = (cpu_w / sys_w * 100.0).clamp(0.0, 100.0);
-                    println!(
-                        "  ├─ CPU / SoC ({}): {:.2} W ({:.0}%)",
-                        hw.primary_source, cpu_w, cpu_pct
-                    );
-                }
-                if let Some(plat_w) = hw.platform_watts {
+                    println!("  ├─ CPU / SoC (RAPL pkg): {:.2} W ({:.0}%)", cpu_w, cpu_pct);
+                    let plat_w = (sys_w - cpu_w).max(0.0);
                     let plat_pct = (plat_w / sys_w * 100.0).clamp(0.0, 100.0);
-                    let bl_s = hw
-                        .backlight_pct
-                        .map(|b| format!("Backlight {b:.0}%"))
-                        .unwrap_or_else(|| "Backlight n/a".into());
-                    let wifi_s = hw
-                        .wifi_power_save
-                        .map(|on| format!("Wi-Fi PS {}", if on { "on" } else { "off" }))
-                        .unwrap_or_else(|| "Wi-Fi n/a".into());
                     println!(
                         "  └─ Display / Radio / Platform: {:.2} W ({:.0}%)  [{bl_s} · ABM {abm_s} · {wifi_s}]",
                         plat_w, plat_pct
+                    );
+                } else {
+                    println!(
+                        "  └─ {bl_s} · ABM {abm_s} · {wifi_s}  (run with sudo for RAPL CPU vs Platform split)"
                     );
                 }
             } else if let Some(w) = hw.primary_watts {
@@ -544,6 +548,14 @@ fn main() -> Result<()> {
                     "  ... and {} more (`wattdog optimize --endurance` for full list)",
                     bad.len() - 14
                 );
+            }
+
+            let boot_tips = boot_cmdline_tips();
+            if !boot_tips.is_empty() {
+                println!("\nBoot-Time Ultra-Idle Tips:");
+                for tip in boot_tips {
+                    println!("  • {tip}");
+                }
             }
 
             println!("\nTop Wakeup / CPU Processes:");
@@ -770,7 +782,11 @@ fn main() -> Result<()> {
             Ok(())
         }
 
-        Commands::Endurance { run, fast } => {
+        Commands::Endurance {
+            run,
+            park_smt,
+            fast,
+        } => {
             let snap = default_snapshot_path();
             if fast {
                 let (applied, notes) = apply_safe_tweaks_for_mode(&snap, OptimizeMode::Endurance)?;
@@ -782,6 +798,13 @@ fn main() -> Result<()> {
                 }
             } else {
                 run_optimize_verify(&snap, OptimizeMode::Endurance)?;
+            }
+
+            if park_smt {
+                let parked = park_smt_siblings(&snap)?;
+                println!(
+                    "SMT hard-parking: offlined {parked} secondary sibling thread(s) (~50% fewer timer/RCU IRQs; restore via `sudo wattdog optimize --restore`)"
+                );
             }
 
             if run {

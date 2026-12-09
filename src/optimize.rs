@@ -344,17 +344,55 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
                 }
                 let dpm_lvl = item.join("device/power_dpm_force_performance_level");
                 if let Some(cur) = read_trimmed(dpm_lvl.to_string_lossy().as_ref()) {
+                    let target = if endurance { "low" } else { "auto" };
+                    let is_opt = if endurance {
+                        cur == "low"
+                    } else {
+                        cur == "auto" || cur == "low"
+                    };
                     tweaks.push(HardwareTweak {
                         id: format!("gpu-dpm-level-{name}"),
                         category: TweakCategory::Gpu,
                         label: format!("GPU DPM performance level ({name})"),
                         path: dpm_lvl,
-                        is_optimal: cur == "auto" || cur == "low",
+                        is_optimal: is_opt,
                         current: cur,
-                        target: "auto".into(),
+                        target: target.into(),
                         safe: true,
-                        note: "Prevents GPU from being pinned at high clock/voltage levels".into(),
+                        note: if endurance {
+                            "Locks GPU SCLK/MCLK/FCLK/SOCCLK to lowest idle floor (saves 1-2.5W)"
+                                .into()
+                        } else {
+                            "Prevents GPU from being pinned at high clock/voltage levels".into()
+                        },
                     });
+                }
+
+                // Intel i915 iGPU boost frequency cap in Endurance mode (vendor-agnostic)
+                let i915_boost = item.join("gt_boost_freq_mhz");
+                let i915_rp1 = item.join("gt_RP1_freq_mhz");
+                if endurance {
+                    if let (Some(cur_s), Some(rp1_s)) = (
+                        read_trimmed(i915_boost.to_string_lossy().as_ref()),
+                        read_trimmed(i915_rp1.to_string_lossy().as_ref()),
+                    ) {
+                        if let (Ok(cur_n), Ok(rp1_n)) = (cur_s.parse::<u64>(), rp1_s.parse::<u64>()) {
+                            if rp1_n > 0 {
+                                tweaks.push(HardwareTweak {
+                                    id: format!("gpu-i915-boost-{name}"),
+                                    category: TweakCategory::Gpu,
+                                    label: format!("Intel iGPU boost freq cap ({name})"),
+                                    path: i915_boost,
+                                    is_optimal: cur_n <= rp1_n,
+                                    current: format!("{cur_n} MHz"),
+                                    target: format!("{rp1_n} MHz"),
+                                    safe: true,
+                                    note: "Caps Intel iGPU idle boost spikes to efficient RP1 frequency"
+                                        .into(),
+                                });
+                            }
+                        }
+                    }
                 }
             } else if name.contains("eDP") {
                 let abm_path = item.join("amdgpu/panel_power_savings");
@@ -460,7 +498,7 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
         });
     }
 
-    // 10. Kernel NMI watchdog
+    // 10. Kernel NMI & softlockup watchdogs + VM stat_interval (massive idle IRQ reduction!)
     let nmi_path = PathBuf::from("/proc/sys/kernel/nmi_watchdog");
     if let Some(cur) = read_trimmed(nmi_path.to_string_lossy().as_ref()) {
         tweaks.push(HardwareTweak {
@@ -473,6 +511,40 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
             target: "0".into(),
             safe: true,
             note: "Stops periodic NMI hardware counter interrupts across every core".into(),
+        });
+    }
+
+    if endurance {
+        let wd_path = PathBuf::from("/proc/sys/kernel/watchdog");
+        if let Some(cur) = read_trimmed(wd_path.to_string_lossy().as_ref()) {
+            tweaks.push(HardwareTweak {
+                id: "softlockup-watchdog".into(),
+                category: TweakCategory::Kernel,
+                label: "Kernel softlockup watchdog timer".into(),
+                path: wd_path,
+                is_optimal: cur == "0",
+                current: cur,
+                target: "0".into(),
+                safe: true,
+                note: "Stops periodic per-CPU softlockup timer wakeups in deep idle".into(),
+            });
+        }
+    }
+
+    let stat_iv = PathBuf::from("/proc/sys/vm/stat_interval");
+    if let Some(cur) = read_trimmed(stat_iv.to_string_lossy().as_ref()) {
+        let cur_num = cur.parse::<u64>().unwrap_or(1);
+        let target_num = if endurance { 15 } else { 10 };
+        tweaks.push(HardwareTweak {
+            id: "vm-stat-interval".into(),
+            category: TweakCategory::Kernel,
+            label: "VM per-CPU stat sync interval (sec)".into(),
+            path: stat_iv,
+            is_optimal: cur_num >= target_num,
+            current: cur,
+            target: target_num.to_string(),
+            safe: true,
+            note: "Cuts 1 Hz per-CPU vmstat timer wakeups by 10-15x across all cores".into(),
         });
     }
 
@@ -558,7 +630,7 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
         });
     }
 
-    // 13. PCI runtime PM (non-host-bridge devices)
+    // 13. PCI runtime PM (skips host/ISA bridges 0x0600/0x0601, INCLUDES pcieport root ports 0x0604!)
     if let Ok(entries) = fs::read_dir("/sys/bus/pci/devices") {
         let mut pci_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         pci_paths.sort();
@@ -569,7 +641,12 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
             };
             let class =
                 read_trimmed(dev.join("class").to_string_lossy().as_ref()).unwrap_or_default();
-            if class.starts_with("0x06") {
+            let driver = fs::read_link(dev.join("driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .unwrap_or_else(|| class.clone());
+            // Skip non-pcieport bridges (host bridge 0x0600, ISA bridge 0x0601, etc.)
+            if class.starts_with("0x06") && driver != "pcieport" {
                 continue;
             }
             let addr = dev
@@ -577,10 +654,6 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("pci")
                 .to_string();
-            let driver = fs::read_link(dev.join("driver"))
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                .unwrap_or_else(|| class.clone());
             tweaks.push(HardwareTweak {
                 id: format!("pci-pm-{addr}"),
                 category: TweakCategory::Pcie,
@@ -789,6 +862,20 @@ fn apply_one_internal(tw: &HardwareTweak, snapshot: &mut TweakSnapshot) -> Resul
         let raw = if tw.target == "on" { "0" } else { "1" };
         return fs::write(&tw.path, format!("{raw}\n")).map_err(|e| format!("{}: {e}", tw.id));
     }
+    if tw.id.starts_with("gpu-i915-boost-") {
+        let key = tw.path.to_string_lossy().to_string();
+        let prev = read_trimmed(&key).unwrap_or_default();
+        let raw = tw.target.trim_end_matches(" MHz").trim();
+        return match fs::write(&tw.path, format!("{raw}\n")) {
+            Ok(()) => {
+                if !prev.is_empty() {
+                    snapshot.values.entry(key).or_insert(prev);
+                }
+                Ok(())
+            }
+            Err(e) => Err(format!("{}: {e}", tw.id)),
+        };
+    }
     if tw.id.starts_with("display-abm-") {
         let key = tw.path.to_string_lossy().to_string();
         let prev = read_trimmed(&key).unwrap_or_else(|| "0".into());
@@ -935,6 +1022,72 @@ pub fn apply_safe_tweaks_for_mode(
 
     save_snapshot(snapshot_path, &snapshot)?;
     Ok((applied, notes))
+}
+
+/// Offline secondary SMT sibling threads (e.g. half the logical CPUs on any SMT/HT machine)
+/// to cut kernel per-CPU timer, RCU, and TLB shootdown interrupts by ~50% in ultra-idle mode.
+/// Snapshots every offlined CPU so `optimize --restore` brings them all cleanly back online.
+pub fn park_smt_siblings(snapshot_path: &Path) -> Result<usize> {
+    use crate::telemetry::{detect_cpu_topology, detect_online_cpus};
+    let nr = detect_online_cpus();
+    let topo = detect_cpu_topology(nr);
+    let mut snapshot = load_or_empty_snapshot(snapshot_path);
+    let mut parked = 0usize;
+
+    for t in topo {
+        // Offline only the higher-numbered sibling of each SMT pair (never CPU 0!)
+        if t.smt_sibling >= 0 && t.cpu > t.smt_sibling as usize && t.cpu > 0 {
+            let p = PathBuf::from(format!("/sys/devices/system/cpu/cpu{}/online", t.cpu));
+            if let Some(prev) = read_trimmed(p.to_string_lossy().as_ref()) {
+                if prev == "1" && fs::write(&p, "0\n").is_ok() {
+                    snapshot
+                        .values
+                        .entry(p.to_string_lossy().to_string())
+                        .or_insert("1".into());
+                    parked += 1;
+                }
+            }
+        }
+    }
+    save_snapshot(snapshot_path, &snapshot)?;
+    Ok(parked)
+}
+
+/// Inspect `/proc/cmdline` and runtime state for vendor-agnostic boot-time power tips.
+pub fn boot_cmdline_tips() -> Vec<String> {
+    let mut tips = Vec::new();
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+
+    if let Some(raw) = read_trimmed("/sys/module/pcie_aspm/parameters/policy") {
+        let cur = parse_bracketed(&raw).unwrap_or(raw);
+        if cur != "powersave" && cur != "powersupersave" && !cmdline.contains("pcie_aspm.policy=") {
+            tips.push(
+                "Add `pcie_aspm.policy=powersupersave` to kernel cmdline (unlocks BIOS-locked PCIe L1ss deep package C-states, ~0.5-1.5W idle)".into(),
+            );
+        }
+    }
+    if Path::new("/sys/module/nvme_core/parameters/default_ps_max_latency_us").exists()
+        && !cmdline.contains("nvme_core.default_ps_max_latency_us=")
+    {
+        if let Some(cur) = read_trimmed("/sys/module/nvme_core/parameters/default_ps_max_latency_us")
+        {
+            if cur.parse::<u64>().unwrap_or(0) == 0 {
+                tips.push(
+                    "Add `nvme_core.default_ps_max_latency_us=100000` to enable NVMe APST sleep (~0.5-1W idle)".into(),
+                );
+            }
+        }
+    }
+    if Path::new("/sys/class/drm/card0/device/vendor").exists()
+        || Path::new("/sys/class/drm/card1/device/vendor").exists()
+    {
+        if !cmdline.contains("rcu_nocbs=") {
+            tips.push(
+                "Optional ultra-idle: add `rcu_nocbs=all` to offload RCU callbacks off sleeping cores".into(),
+            );
+        }
+    }
+    tips
 }
 
 /// Restore all sysfs & Wi-Fi knobs from a previously saved snapshot.
