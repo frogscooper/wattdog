@@ -23,12 +23,13 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::dvfs::DynamicDvfsController;
 use crate::nn::{
     EvalMetrics, NnWeights, OnlineCmaEs, PowerProfile, FEATURE_NAMES, HIDDEN_NAMES, NN_IN,
 };
 use crate::optimize::{
-    apply_safe_tweaks, apply_single_tweak, audit_hardware, default_snapshot_path, restore_snapshot,
-    HardwareTweak,
+    apply_safe_tweaks, apply_safe_tweaks_for_mode, apply_single_tweak, audit_hardware_for_mode,
+    default_snapshot_path, restore_snapshot, HardwareTweak, OptimizeMode,
 };
 use crate::scheduler::{
     KernelPidStat, KernelStatsDelta, WattdogScheduler, LAT_BUCKET_BOUNDS_US, LAT_BUCKET_LABELS,
@@ -161,10 +162,15 @@ pub fn run_tui(
         tel.sample()
     };
     let topology = tel.topology().to_vec();
-    let tweaks = audit_hardware();
+    let tweaks = audit_hardware_for_mode(OptimizeMode::Endurance);
     let mut opt_table_state = TableState::default();
     if !tweaks.is_empty() {
         opt_table_state.select(Some(0));
+    }
+
+    let mut dvfs = DynamicDvfsController::new(nn_attached, true);
+    if nn_attached {
+        dvfs.update(opts.profile, hw.on_battery, 256.0, hw.c0_active_pct, 0);
     }
 
     let (_, _, eff_budget, _, _) = opts.profile.bounds(opts.lat_budget_us);
@@ -297,15 +303,23 @@ pub fn run_tui(
                         }
                         KeyCode::Char('p') => {
                             state.profile = state.profile.next();
-                            push_live_ctrl(&mut state, sched.as_mut());
+                            push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
                             let (pmin, pmax, lg, smin, smax) =
                                 state.profile.bounds(state.lat_budget_us);
+                            let cap = state
+                                .profile
+                                .active_cpu_cap(state.topology.len(), state.hw.on_battery);
                             state.cma.lat_budget_us = lg as f64;
                             state.status_msg = format!(
-                                "Profile -> {} (perf {}..{} | slice {:.1}..{:.1}ms | guard {}µs)",
+                                "Profile -> {} (perf {}..{} | cap {} | slice {:.1}..{:.1}ms | guard {}µs)",
                                 state.profile.label(),
                                 pmin,
                                 pmax,
+                                if cap == 0 {
+                                    "all".into()
+                                } else {
+                                    format!("{cap}CPUs")
+                                },
                                 smin as f64 / 1000.0,
                                 smax as f64 / 1000.0,
                                 lg
@@ -313,7 +327,7 @@ pub fn run_tui(
                         }
                         KeyCode::Char('[') => {
                             state.lat_budget_us = state.lat_budget_us.saturating_sub(250).max(500);
-                            push_live_ctrl(&mut state, sched.as_mut());
+                            push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
                             let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
                             state.cma.lat_budget_us = lg as f64;
                             state.status_msg =
@@ -321,7 +335,7 @@ pub fn run_tui(
                         }
                         KeyCode::Char(']') => {
                             state.lat_budget_us = (state.lat_budget_us + 250).min(15_000);
-                            push_live_ctrl(&mut state, sched.as_mut());
+                            push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
                             let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
                             state.cma.lat_budget_us = lg as f64;
                             state.status_msg =
@@ -374,6 +388,27 @@ pub fn run_tui(
                             }
                             state.status_msg =
                                 "Reset NN weights & CMA-ES to built-in energy-aware prior".into();
+                        }
+                        KeyCode::Char('e') => {
+                            let snap = default_snapshot_path();
+                            match apply_safe_tweaks_for_mode(&snap, OptimizeMode::Endurance) {
+                                Ok((n, notes)) => {
+                                    state.profile = PowerProfile::Endurance;
+                                    push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
+                                    refresh_tweaks(&mut state);
+                                    state.status_msg = if notes.is_empty() {
+                                        format!("ENDURANCE active: applied {n} max-hours tweaks (turbo OFF, EPP=power, ABM=3, Wi-Fi PS)")
+                                    } else {
+                                        format!(
+                                            "ENDURANCE applied {n} tweaks ({} skipped/denied)",
+                                            notes.len()
+                                        )
+                                    };
+                                }
+                                Err(e) => {
+                                    state.status_msg = format!("Endurance failed: {e}");
+                                }
+                            }
                         }
                         KeyCode::Char('a') => {
                             let snap = default_snapshot_path();
@@ -465,8 +500,8 @@ pub fn run_tui(
                     }
                 }
 
-                // Keep kernel AC/Battery + thermal power_pressure synchronized live
-                push_live_ctrl(&mut state, sched.as_mut());
+                // Keep kernel AC/Battery + thermal power_pressure + core-cap + dynamic DVFS synchronized live
+                push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
 
                 if let Some(s) = sched.as_mut() {
                     if s.exited() {
@@ -576,22 +611,37 @@ pub fn run_tui(
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
+    drop(dvfs);
     drop(sched);
     res
 }
 
-fn push_live_ctrl(state: &mut AppState, sched: Option<&mut WattdogScheduler<'_>>) {
+fn push_live_ctrl(
+    state: &mut AppState,
+    sched: Option<&mut WattdogScheduler<'_>>,
+    dvfs: &mut DynamicDvfsController,
+) {
     if let Some(s) = sched {
         let (pmin, pmax, lg, smin, smax) = state.profile.bounds(state.lat_budget_us);
         let pp = state
             .profile
             .power_pressure(state.hw.on_battery, state.hw.hwmon.cpu_temp_c);
-        let _ = s.update_ctrl_live(pmin, pmax, lg, smin, smax, pp);
+        let cap = state
+            .profile
+            .active_cpu_cap(state.topology.len(), state.hw.on_battery);
+        let _ = s.update_ctrl_live(pmin, pmax, lg, smin, smax, pp, cap);
+        dvfs.update(
+            state.profile,
+            state.hw.on_battery,
+            state.kstats.avg_perf,
+            state.hw.c0_active_pct,
+            state.kstats.lat_guard_trips,
+        );
     }
 }
 
 fn refresh_tweaks(state: &mut AppState) {
-    state.tweaks = audit_hardware();
+    state.tweaks = audit_hardware_for_mode(OptimizeMode::Endurance);
     if state.tweaks.is_empty() {
         state.opt_table_state.select(None);
     } else if let Some(sel) = state.opt_table_state.selected() {
@@ -664,6 +714,7 @@ fn draw_header(f: &mut Frame, area: Rect, s: &AppState) {
     };
 
     let prof_color = match s.profile {
+        PowerProfile::Endurance => Color::Green,
         PowerProfile::Eco => Color::LightGreen,
         PowerProfile::Balanced | PowerProfile::Auto => Color::Cyan,
         PowerProfile::Performance => Color::LightMagenta,
@@ -692,9 +743,10 @@ fn draw_header(f: &mut Frame, area: Rect, s: &AppState) {
         .battery
         .as_ref()
         .map(|b| {
-            let eta = b
-                .remaining_hours
-                .map(|h| format!(" {h:.1}h"))
+            let eta = s
+                .hw
+                .projected_hours
+                .map(|h| format!(" ~{h:.1}h"))
                 .unwrap_or_default();
             format!("BAT {}%{eta}", b.capacity_pct)
         })
@@ -839,16 +891,27 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
         ))
     };
 
+    let boost_s = s
+        .hw
+        .boost_enabled
+        .map(|b| if b { "ON" } else { "OFF" })
+        .unwrap_or("—");
+    let abm_s = s
+        .hw
+        .abm_level
+        .map(|l| format!("L{l}"))
+        .unwrap_or_else(|| "—".into());
     let pinfo = Paragraph::new(vec![
         Line::from(format!(
             "RAPL Pkg: {pkg}  Core: {core}  SoC: {soc}  Bat: {bat_w}"
         )),
         Line::from(format!(
-            "Clocks: {:.0} MHz  Gov: {}  EPP: {}  C0: {:.1}%",
+            "Clocks: {:.0} MHz  Gov: {}  EPP: {}  Boost: {boost_s}  C0: {:.1}%",
             s.hw.avg_freq_mhz, s.hw.governor, s.hw.epp, s.hw.c0_active_pct
         )),
         Line::from(format!(
-            "Thermals: CPU {cpu_t}  GPU {gpu_t}  Fan {fan_s}"
+            "Thermals: CPU {cpu_t}  GPU {gpu_t}  Fan {fan_s}  ABM: {abm_s}  Idle: {}",
+            s.hw.cpuidle_governor
         )),
         ab_line,
     ])
@@ -926,10 +989,11 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
         .gauge_style(Style::default().fg(Color::LightGreen))
         .ratio(pack_ratio)
         .label(format!(
-            "PACK {:.0}%  │  SPREAD {:.0}%  (bias {:+})",
+            "PACK {:.0}% │ SPREAD {:.0}% (bias {:+} · parked {})",
             s.kstats.pack_ratio_pct,
             (100.0 - s.kstats.pack_ratio_pct).clamp(0.0, 100.0),
-            s.kstats.last_pack_bias
+            s.kstats.last_pack_bias,
+            s.kstats.parked_saves
         ));
     f.render_widget(pack_gauge, nn_chunks[1]);
 
@@ -1542,7 +1606,7 @@ fn draw_footer(f: &mut Frame, area: Rect, s: &AppState) {
     let lines = vec![
         Line::styled(&s.status_msg, Style::default().fg(Color::LightGreen)),
         Line::styled(
-            " [1-4/Tab] Views  [p] Profile  [t] Train  [n] NN A/B  [ / ] Budget  [a] Apply  [r] Restore  [s] Save  [R] Reset  [?] Help  [q] Quit",
+            " [1-4/Tab] Views  [p] Profile  [e] Endurance  [t] Train  [n] A/B  [a] Apply  [r] Restore  [s] Save  [?] Help  [q] Quit",
             Style::default().fg(Color::DarkGray),
         ),
     ];
@@ -1567,7 +1631,8 @@ fn draw_help_overlay(f: &mut Frame, area: Rect) {
         ),
         Line::raw(""),
         Line::raw("  1 / 2 / 3 / 4, Tab   Switch between Overview, Cores&NN, Latency, Optimize"),
-        Line::raw("  p                    Cycle power profile (AUTO / ECO / BALANCED / PERF)"),
+        Line::raw("  p                    Cycle profile (AUTO / ENDUR / ECO / BALANCED / PERF)"),
+        Line::raw("  e                    Apply all ENDURANCE max-battery-hours tweaks now"),
         Line::raw("  t                    Pause / resume live Antithetic CMA-ES training"),
         Line::raw("  n                    Toggle in-kernel NN On/Off (records live A/B Watts)"),
         Line::raw("  [ / ]                Tighten / relax hard latency guardrail (±250 µs)"),

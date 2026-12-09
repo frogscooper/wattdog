@@ -16,6 +16,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::dvfs::DynamicDvfsController;
 use crate::nn::{EvalMetrics, NnWeights, OnlineCmaEs, PowerProfile};
 use crate::scheduler::{SchedulerConfig, WattdogScheduler};
 use crate::telemetry::TelemetryReader;
@@ -101,6 +102,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
     let pwr_press = opts
         .profile
         .power_pressure(probe_hw.on_battery, probe_hw.hwmon.cpu_temp_c);
+    let cpu_cap = opts.profile.active_cpu_cap(nr_cpus, probe_hw.on_battery);
 
     // Optional one-time online CMA-ES warmup before interleaved A/B rounds
     let mut trained_weights = opts.initial_weights.clone();
@@ -119,10 +121,13 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             slice_min_us: smin,
             slice_max_us: smax,
             power_pressure: pwr_press,
+            active_cpu_cap: cpu_cap,
             nn_enabled: true,
         };
         let mut sched =
             WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
+        let mut dvfs = DynamicDvfsController::new(true, true);
+        dvfs.update(opts.profile, probe_hw.on_battery, 320.0, probe_hw.c0_active_pct, 0);
         let mut cma = OnlineCmaEs::new(trained_weights.clone(), lg as f64, 0x5741_5454);
         let _ = sched.hot_swap_weights(&cma.current_candidate(), 0);
         let _ = sched.read_stats_delta();
@@ -143,7 +148,15 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             });
             let target = if rejected { &cma.best_weights } else { &next_w };
             let _ = sched.hot_swap_weights(target, cma.generation);
+            dvfs.update(
+                opts.profile,
+                hw.on_battery,
+                ks.avg_perf,
+                hw.c0_active_pct,
+                ks.lat_guard_trips,
+            );
         }
+        drop(dvfs);
         trained_weights = cma.best_weights.clone();
         if let Some(save_path) = opts.save_weights_path {
             let _ = trained_weights.save_profile(save_path, cma.generation, cma.best_loss);
@@ -193,10 +206,13 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 slice_min_us: smin,
                 slice_max_us: smax,
                 power_pressure: pwr_press,
+                active_cpu_cap: cpu_cap,
                 nn_enabled: true,
             };
             let mut sched =
                 WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
+            let mut dvfs = DynamicDvfsController::new(true, true);
+            dvfs.update(opts.profile, probe_hw.on_battery, 256.0, 10.0, 0);
             let _ = sched.read_stats_delta();
             let res = run_suite(tel, opts.duration_secs, nr_cpus, !opts.json);
             let ks = sched.read_stats_delta();
@@ -207,6 +223,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             perf_acc += ks.avg_perf;
             slice_acc += ks.avg_slice_ms;
             pack_acc += ks.pack_ratio_pct;
+            drop(dvfs);
             drop(sched);
             Ok(res)
         };

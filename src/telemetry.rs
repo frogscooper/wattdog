@@ -63,6 +63,11 @@ pub struct BatteryInfo {
     pub capacity_pct: u32,
     pub power_w: Option<f64>,
     pub remaining_hours: Option<f64>,
+    pub energy_now_wh: Option<f64>,
+    pub energy_full_wh: Option<f64>,
+    pub energy_design_wh: Option<f64>,
+    pub health_pct: Option<f64>,
+    pub cycle_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -105,6 +110,9 @@ pub struct HardwareSnapshot {
     pub hwmon: HwmonTelemetry,
     pub primary_watts: Option<f64>,
     pub primary_source: String,
+    /// Projected battery runtime in hours at current draw (exact when discharging,
+    /// estimated whole-system runtime from battery capacity + current CPU/SoC draw on AC).
+    pub projected_hours: Option<f64>,
     pub on_battery: bool,
     pub cstates: Vec<CStateResidency>,
     pub c0_active_pct: f64,
@@ -114,6 +122,9 @@ pub struct HardwareSnapshot {
     pub scaling_driver: String,
     pub governor: String,
     pub epp: String,
+    pub boost_enabled: Option<bool>,
+    pub cpuidle_governor: String,
+    pub abm_level: Option<u8>,
     pub platform_profile: Option<String>,
     pub top_procs: Vec<ProcEntry>,
 }
@@ -187,6 +198,10 @@ impl TelemetryReader {
             .unwrap_or_else(|| "unknown".into());
         let epp = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
             .unwrap_or_else(|| "n/a".into());
+        let boost_enabled = read_boost_enabled();
+        let cpuidle_governor = read_trimmed("/sys/devices/system/cpu/cpuidle/current_governor")
+            .unwrap_or_else(|| "unknown".into());
+        let abm_level = read_abm_level();
         let platform_profile = read_trimmed("/sys/firmware/acpi/platform_profile");
         let top_procs = if include_procs {
             self.sample_top_procs(12)
@@ -233,12 +248,26 @@ impl TelemetryReader {
             (None, "unavailable (run with sudo for RAPL)".to_string())
         };
 
+        // Projected battery runtime:
+        // - Discharging: exact `energy_now_wh / bat_power_w` (whole-system sensor)
+        // - On AC: estimate whole-system draw (~primary_watts + 2.2W display/chassis baseline)
+        let projected_hours = battery.as_ref().and_then(|b| {
+            if let Some(rem) = b.remaining_hours {
+                return Some(rem);
+            }
+            let wh = b.energy_now_wh.or(b.energy_full_wh)?;
+            let w = primary_watts?;
+            let est_sys_w = (w + 2.2).max(1.5);
+            Some((wh / est_sys_w).clamp(0.1, 48.0))
+        });
+
         HardwareSnapshot {
             rapl,
             battery,
             hwmon,
             primary_watts,
             primary_source,
+            projected_hours,
             on_battery,
             cstates,
             c0_active_pct,
@@ -248,6 +277,9 @@ impl TelemetryReader {
             scaling_driver,
             governor,
             epp,
+            boost_enabled,
+            cpuidle_governor,
+            abm_level,
             platform_profile,
             top_procs,
         }
@@ -621,9 +653,19 @@ fn read_battery() -> Option<BatteryInfo> {
             None
         };
 
+        let energy_now_wh = read_u64(&p.join("energy_now")).map(|uwh| uwh as f64 / 1_000_000.0);
+        let energy_full_wh = read_u64(&p.join("energy_full")).map(|uwh| uwh as f64 / 1_000_000.0);
+        let energy_design_wh =
+            read_u64(&p.join("energy_full_design")).map(|uwh| uwh as f64 / 1_000_000.0);
+        let health_pct = match (energy_full_wh, energy_design_wh) {
+            (Some(full), Some(design)) if design > 0.1 => Some((full / design) * 100.0),
+            _ => None,
+        };
+        let cycle_count = read_u64(&p.join("cycle_count")).map(|v| v as u32);
+
         let remaining_hours = if status == "Discharging" {
-            match (read_u64(&p.join("energy_now")), power_w) {
-                (Some(en_uwh), Some(pw)) if pw > 0.2 => Some((en_uwh as f64 / 1_000_000.0) / pw),
+            match (energy_now_wh, power_w) {
+                (Some(en_wh), Some(pw)) if pw > 0.2 => Some(en_wh / pw),
                 _ => None,
             }
         } else {
@@ -635,6 +677,11 @@ fn read_battery() -> Option<BatteryInfo> {
             capacity_pct,
             power_w,
             remaining_hours,
+            energy_now_wh,
+            energy_full_wh,
+            energy_design_wh,
+            health_pct,
+            cycle_count,
         });
     }
     None
@@ -734,4 +781,33 @@ pub fn read_u64(path: &Path) -> Option<u64> {
     fs::read_to_string(path)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn read_boost_enabled() -> Option<bool> {
+    if let Some(v) = read_trimmed("/sys/devices/system/cpu/cpufreq/boost") {
+        return Some(v == "1");
+    }
+    if let Some(v) = read_trimmed("/sys/devices/system/cpu/intel_pstate/no_turbo") {
+        return Some(v == "0");
+    }
+    None
+}
+
+fn read_abm_level() -> Option<u8> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    for e in entries.flatten() {
+        let p = e.path();
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            if name.contains("eDP") {
+                if let Some(v) =
+                    read_trimmed(p.join("amdgpu/panel_power_savings").to_string_lossy().as_ref())
+                {
+                    if let Ok(lvl) = v.parse::<u8>() {
+                        return Some(lvl);
+                    }
+                }
+            }
+        }
+    }
+    None
 }

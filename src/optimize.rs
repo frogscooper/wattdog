@@ -1,20 +1,34 @@
-//! Hardware sysfs power auditor, HID-safe optimizer (CPU governor/EPP, ACPI platform_profile,
-//! AMD GPU DPM, PCIe ASPM, PCI runtime PM, USB autosuspend, HD Audio, VM writeback, SATA ALPM),
-//! atomic snapshot/rollback, single-knob apply, and systemd/udev persistent exporter.
+//! Hardware sysfs & radio power auditor, HID-safe optimizer (Balanced & Endurance modes),
+//! covering CPU governor/min-freq/EPP/boost, cpuidle `teo`, ACPI `platform_profile`,
+//! AMD GPU DPM & Panel ABM, Wi-Fi power save, PCIe ASPM, PCI runtime PM, USB autosuspend,
+//! HD Audio, VM laptop_mode/writeback, and SATA ALPM, with atomic snapshot/rollback and
+//! persistent systemd/udev export.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::telemetry::{read_trimmed, resolve_config_dir};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimizeMode {
+    /// Balanced savings: preserves full peak turbo boost while eliminating idle/bus waste.
+    Balanced,
+    /// Maximum battery hours: disables turbo spikes, sets EPP=power, EC=low-power,
+    /// GPU=battery, Panel ABM=3, Wi-Fi PS=on, min-freq=hw_min, cpuidle=teo, laptop_mode=5.
+    Endurance,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TweakCategory {
     Cpu,
     Platform,
     Gpu,
+    Display,
+    Wifi,
     Pcie,
     Usb,
     Audio,
@@ -28,6 +42,8 @@ impl TweakCategory {
             Self::Cpu => "CPU",
             Self::Platform => "ACPI",
             Self::Gpu => "GPU",
+            Self::Display => "DISP",
+            Self::Wifi => "WIFI",
             Self::Pcie => "PCIe",
             Self::Usb => "USB",
             Self::Audio => "AUDIO",
@@ -59,8 +75,14 @@ pub fn default_snapshot_path() -> PathBuf {
     resolve_config_dir().join("sysfs_snapshot.json")
 }
 
-/// Audit all hardware power-saving knobs on this Linux machine.
+/// Audit all hardware power-saving knobs in Balanced mode (backwards-compatible default).
 pub fn audit_hardware() -> Vec<HardwareTweak> {
+    audit_hardware_for_mode(OptimizeMode::Balanced)
+}
+
+/// Audit all hardware power-saving knobs for the requested optimization mode.
+pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
+    let endurance = mode == OptimizeMode::Endurance;
     let mut tweaks = Vec::new();
 
     // 1. CPU scaling governor
@@ -79,14 +101,48 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
                 current: cur,
                 target: "powersave".into(),
                 safe: true,
-                note: "Unlocks hardware EPP & dynamic frequency scaling without capping boost".into(),
+                note: "Unlocks hardware EPP & dynamic frequency scaling without capping boost"
+                    .into(),
             });
         }
     }
 
-    // 2. CPU Energy Performance Preference (EPP) — audited independently of governor!
-    // Note: on amd-pstate-epp / intel_pstate, while governor == "performance", the kernel
-    // temporarily reports only "performance" in available preferences until switched to "powersave".
+    // 2. CPU Scaling Min Frequency (on amd-pstate-epp, often pinned to ~1113 MHz instead of 407 MHz!)
+    if let (Some(cur_s), Some(hw_min_s)) = (
+        read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"),
+        read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq"),
+    ) {
+        if let (Ok(cur), Ok(hw_min)) = (cur_s.parse::<u64>(), hw_min_s.parse::<u64>()) {
+            if hw_min > 0 && cur > hw_min + 50_000 {
+                tweaks.push(HardwareTweak {
+                    id: "cpu-min-freq".into(),
+                    category: TweakCategory::Cpu,
+                    label: "CPU min frequency floor (all cores)".into(),
+                    path: PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"),
+                    is_optimal: cur <= hw_min + 50_000,
+                    current: format!("{} MHz", cur / 1000),
+                    target: format!("{} MHz", hw_min / 1000),
+                    safe: true,
+                    note: "Unlocks lowest hardware P-state (~400 MHz) for lower idle/light voltage"
+                        .into(),
+                });
+            } else {
+                tweaks.push(HardwareTweak {
+                    id: "cpu-min-freq".into(),
+                    category: TweakCategory::Cpu,
+                    label: "CPU min frequency floor (all cores)".into(),
+                    path: PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"),
+                    is_optimal: true,
+                    current: format!("{} MHz", cur / 1000),
+                    target: format!("{} MHz", hw_min / 1000),
+                    safe: true,
+                    note: "Lowest hardware idle frequency floor already active".into(),
+                });
+            }
+        }
+    }
+
+    // 3. CPU Energy Performance Preference (EPP) — audited independently of governor!
     if let (Some(cur), Some(avail)) = (
         read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
         read_trimmed(
@@ -99,7 +155,17 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
             read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors")
                 .map(|g| g.split_whitespace().any(|x| x == "powersave"))
                 .unwrap_or(false);
-        let target = if avail.split_whitespace().any(|p| p == "balance_power")
+        let desired = if endurance {
+            if avail.split_whitespace().any(|p| p == "power")
+                || (gov == "performance" && can_powersave)
+            {
+                Some("power")
+            } else if avail.split_whitespace().any(|p| p == "balance_power") {
+                Some("balance_power")
+            } else {
+                None
+            }
+        } else if avail.split_whitespace().any(|p| p == "balance_power")
             || (gov == "performance" && can_powersave)
         {
             Some("balance_power")
@@ -108,11 +174,16 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
         } else {
             None
         };
-        if let Some(target) = target {
-            let is_opt = matches!(
-                cur.as_str(),
-                "balance_power" | "power" | "balance_performance"
-            );
+
+        if let Some(target) = desired {
+            let is_opt = if endurance {
+                cur == "power"
+            } else {
+                matches!(
+                    cur.as_str(),
+                    "balance_power" | "power" | "balance_performance"
+                )
+            };
             tweaks.push(HardwareTweak {
                 id: "cpu-epp".into(),
                 category: TweakCategory::Cpu,
@@ -124,77 +195,214 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
                 current: cur,
                 target: target.into(),
                 safe: true,
-                note: "Guides hardware CPPC/HWP P-state ramp rate without sacrificing peak boost"
+                note: if endurance {
+                    "Biases hardware CPPC/HWP firmly toward minimum voltage & maximum battery hours"
+                        .into()
+                } else {
+                    "Guides hardware CPPC/HWP P-state ramp rate without sacrificing peak boost"
+                        .into()
+                },
+            });
+        }
+    }
+
+    // 4. CPU Turbo Boost (AMD cpufreq/boost or Intel intel_pstate/no_turbo) — Endurance mode lever!
+    let amd_boost = PathBuf::from("/sys/devices/system/cpu/cpufreq/boost");
+    let intel_no_turbo = PathBuf::from("/sys/devices/system/cpu/intel_pstate/no_turbo");
+    if let Some(cur) = read_trimmed(amd_boost.to_string_lossy().as_ref()) {
+        let boost_on = cur == "1";
+        tweaks.push(HardwareTweak {
+            id: "cpu-boost".into(),
+            category: TweakCategory::Cpu,
+            label: "CPU turbo boost (eliminates 1.4V spikes)".into(),
+            path: amd_boost,
+            is_optimal: if endurance { !boost_on } else { true },
+            current: if boost_on { "on".into() } else { "off".into() },
+            target: if endurance { "off".into() } else { "on".into() },
+            safe: true,
+            note: "Disabling turbo in Endurance cuts 3-8W voltage spikes while keeping base clocks snappy"
+                .into(),
+        });
+    } else if let Some(cur) = read_trimmed(intel_no_turbo.to_string_lossy().as_ref()) {
+        let boost_on = cur == "0";
+        tweaks.push(HardwareTweak {
+            id: "cpu-boost-intel".into(),
+            category: TweakCategory::Cpu,
+            label: "Intel turbo boost (eliminates high-V spikes)".into(),
+            path: intel_no_turbo,
+            is_optimal: if endurance { !boost_on } else { true },
+            current: if boost_on { "on".into() } else { "off".into() },
+            target: if endurance { "off".into() } else { "on".into() },
+            safe: true,
+            note: "Disabling turbo in Endurance cuts high-voltage spikes for hours of extra battery"
+                .into(),
+        });
+    }
+
+    // 5. CPUIDLE Governor (`menu` -> `teo` Timer Events Oriented)
+    let idle_gov_path = PathBuf::from("/sys/devices/system/cpu/cpuidle/current_governor");
+    if let (Some(cur), Some(avail)) = (
+        read_trimmed(idle_gov_path.to_string_lossy().as_ref()),
+        read_trimmed("/sys/devices/system/cpu/cpuidle/available_governors"),
+    ) {
+        if avail.split_whitespace().any(|g| g == "teo") {
+            tweaks.push(HardwareTweak {
+                id: "cpuidle-governor".into(),
+                category: TweakCategory::Cpu,
+                label: "CPU idle C-state governor".into(),
+                path: idle_gov_path,
+                is_optimal: cur == "teo",
+                current: cur,
+                target: "teo".into(),
+                safe: true,
+                note: "Timer Events Oriented governor enters deep C3/C6 faster on tickless laptops"
                     .into(),
             });
         }
     }
 
-    // 3. ACPI platform profile (ThinkPad, Framework, Dell, Lenovo, HP, ASUS)
+    // 6. ACPI platform profile (ThinkPad, Framework, Dell, Lenovo, HP, ASUS)
     let plat_path = PathBuf::from("/sys/firmware/acpi/platform_profile");
     if let (Some(cur), Some(choices)) = (
         read_trimmed(plat_path.to_string_lossy().as_ref()),
         read_trimmed("/sys/firmware/acpi/platform_profile_choices"),
     ) {
-        if choices.split_whitespace().any(|c| c == "balanced") {
+        let desired = if endurance {
+            if choices.split_whitespace().any(|c| c == "low-power") {
+                Some("low-power")
+            } else if choices.split_whitespace().any(|c| c == "quiet") {
+                Some("quiet")
+            } else if choices.split_whitespace().any(|c| c == "balanced") {
+                Some("balanced")
+            } else {
+                None
+            }
+        } else if choices.split_whitespace().any(|c| c == "balanced") {
+            Some("balanced")
+        } else {
+            None
+        };
+        if let Some(target) = desired {
+            let is_opt = if endurance {
+                cur == "low-power" || cur == "quiet"
+            } else {
+                cur == "balanced" || cur == "low-power" || cur == "quiet"
+            };
             tweaks.push(HardwareTweak {
                 id: "acpi-platform-profile".into(),
                 category: TweakCategory::Platform,
                 label: "ACPI firmware platform profile".into(),
                 path: plat_path,
-                is_optimal: cur == "balanced" || cur == "low-power" || cur == "quiet",
+                is_optimal: is_opt,
                 current: cur,
-                target: "balanced".into(),
+                target: target.into(),
                 safe: true,
-                note: "Sets EC thermal/power envelope to balanced instead of max-fan performance"
-                    .into(),
+                note: if endurance {
+                    "Drops EC STAPM/PPT power envelope & keeps chassis fan at 0 RPM".into()
+                } else {
+                    "Sets EC thermal/power envelope to balanced instead of max-fan performance"
+                        .into()
+                },
             });
         }
     }
 
-    // 4. AMD GPU DPM state & performance level
+    // 7. AMD GPU DPM & Panel Power Savings (ABM — huge display backlight savings!)
     if let Ok(entries) = fs::read_dir("/sys/class/drm") {
-        let mut cards: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        cards.sort();
-        for card in cards {
-            let Some(name) = card.file_name().and_then(|s| s.to_str()) else {
+        let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        items.sort();
+        for item in items {
+            let Some(name) = item.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !name.starts_with("card") || name.contains('-') {
+            if !name.starts_with("card") {
                 continue;
             }
-            let dpm_state = card.join("device/power_dpm_state");
-            if let Some(cur) = read_trimmed(dpm_state.to_string_lossy().as_ref()) {
-                tweaks.push(HardwareTweak {
-                    id: format!("gpu-dpm-state-{name}"),
-                    category: TweakCategory::Gpu,
-                    label: format!("GPU DPM power state ({name})"),
-                    path: dpm_state,
-                    is_optimal: cur == "balanced" || cur == "battery",
-                    current: cur,
-                    target: "balanced".into(),
-                    safe: true,
-                    note: "Allows GPU clocks & voltage to idle cleanly between frames".into(),
-                });
+            if !name.contains('-') {
+                let dpm_state = item.join("device/power_dpm_state");
+                if let Some(cur) = read_trimmed(dpm_state.to_string_lossy().as_ref()) {
+                    let target = if endurance { "battery" } else { "balanced" };
+                    let is_opt = if endurance {
+                        cur == "battery"
+                    } else {
+                        cur == "balanced" || cur == "battery"
+                    };
+                    tweaks.push(HardwareTweak {
+                        id: format!("gpu-dpm-state-{name}"),
+                        category: TweakCategory::Gpu,
+                        label: format!("GPU DPM power state ({name})"),
+                        path: dpm_state,
+                        is_optimal: is_opt,
+                        current: cur,
+                        target: target.into(),
+                        safe: true,
+                        note: "Lowers GPU clock/voltage table and enables deep display-off idle"
+                            .into(),
+                    });
+                }
+                let dpm_lvl = item.join("device/power_dpm_force_performance_level");
+                if let Some(cur) = read_trimmed(dpm_lvl.to_string_lossy().as_ref()) {
+                    tweaks.push(HardwareTweak {
+                        id: format!("gpu-dpm-level-{name}"),
+                        category: TweakCategory::Gpu,
+                        label: format!("GPU DPM performance level ({name})"),
+                        path: dpm_lvl,
+                        is_optimal: cur == "auto" || cur == "low",
+                        current: cur,
+                        target: "auto".into(),
+                        safe: true,
+                        note: "Prevents GPU from being pinned at high clock/voltage levels".into(),
+                    });
+                }
+            } else if name.contains("eDP") {
+                let abm_path = item.join("amdgpu/panel_power_savings");
+                if let Some(cur) = read_trimmed(abm_path.to_string_lossy().as_ref()) {
+                    let cur_lvl = cur.parse::<u8>().unwrap_or(0);
+                    let target_lvl: u8 = if endurance { 3 } else { 2 };
+                    tweaks.push(HardwareTweak {
+                        id: format!("display-abm-{name}"),
+                        category: TweakCategory::Display,
+                        label: format!("Panel Adaptive Backlight ABM ({name})"),
+                        path: abm_path,
+                        is_optimal: cur_lvl >= target_lvl,
+                        current: format!("level {cur_lvl}"),
+                        target: format!("level {target_lvl}"),
+                        safe: true,
+                        note: "AMD ABM trims 0.8-1.8W display backlight power with minimal visual change"
+                            .into(),
+                    });
+                }
             }
-            let dpm_lvl = card.join("device/power_dpm_force_performance_level");
-            if let Some(cur) = read_trimmed(dpm_lvl.to_string_lossy().as_ref()) {
+        }
+    }
+
+    // 8. Wi-Fi Radio Power Save (`iw dev <iface> set power_save on`) — saves ~0.8-1.5W!
+    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+        let mut ifaces: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().join("wireless").exists())
+            .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+            .collect();
+        ifaces.sort();
+        for iface in ifaces {
+            if let Some(cur) = query_wifi_power_save(&iface) {
                 tweaks.push(HardwareTweak {
-                    id: format!("gpu-dpm-level-{name}"),
-                    category: TweakCategory::Gpu,
-                    label: format!("GPU DPM performance level ({name})"),
-                    path: dpm_lvl,
-                    is_optimal: cur == "auto" || cur == "low",
+                    id: format!("wifi-ps-{iface}"),
+                    category: TweakCategory::Wifi,
+                    label: format!("Wi-Fi radio power_save ({iface})"),
+                    path: PathBuf::from(format!("iw:{iface}")),
+                    is_optimal: cur == "on",
                     current: cur,
-                    target: "auto".into(),
+                    target: "on".into(),
                     safe: true,
-                    note: "Prevents GPU from being pinned at high clock/voltage levels".into(),
+                    note: "Allows Wi-Fi radio to sleep between beacons (saves ~0.8-1.5W idle)"
+                        .into(),
                 });
             }
         }
     }
 
-    // 5. PCIe ASPM policy
+    // 9. PCIe ASPM policy
     let aspm_path = PathBuf::from("/sys/module/pcie_aspm/parameters/policy");
     if let Some(raw) = read_trimmed(aspm_path.to_string_lossy().as_ref()) {
         let cur = parse_bracketed(&raw).unwrap_or_else(|| raw.clone());
@@ -217,7 +425,7 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
         });
     }
 
-    // 6. Kernel NMI watchdog
+    // 10. Kernel NMI watchdog
     let nmi_path = PathBuf::from("/proc/sys/kernel/nmi_watchdog");
     if let Some(cur) = read_trimmed(nmi_path.to_string_lossy().as_ref()) {
         tweaks.push(HardwareTweak {
@@ -233,20 +441,37 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
         });
     }
 
-    // 7. VM dirty writeback & expire intervals
+    // 11. VM laptop_mode + dirty writeback & expire intervals
+    let lm_path = PathBuf::from("/proc/sys/vm/laptop_mode");
+    if let Some(cur) = read_trimmed(lm_path.to_string_lossy().as_ref()) {
+        let cur_num = cur.parse::<u64>().unwrap_or(0);
+        tweaks.push(HardwareTweak {
+            id: "vm-laptop-mode".into(),
+            category: TweakCategory::Kernel,
+            label: "VM laptop_mode disk write coalescing".into(),
+            path: lm_path,
+            is_optimal: cur_num >= 5,
+            current: cur,
+            target: "5".into(),
+            safe: true,
+            note: "Coalesces storage writes so NVMe stays in deep APST sleep (PS3/PS4)".into(),
+        });
+    }
+
     let wb_path = PathBuf::from("/proc/sys/vm/dirty_writeback_centisecs");
     if let Some(cur) = read_trimmed(wb_path.to_string_lossy().as_ref()) {
         let cur_num = cur.parse::<u64>().unwrap_or(500);
+        let target_num = if endurance { 3000 } else { 1500 };
         tweaks.push(HardwareTweak {
             id: "vm-dirty-writeback".into(),
             category: TweakCategory::Kernel,
             label: "VM dirty writeback interval (cs)".into(),
             path: wb_path,
-            is_optimal: cur_num >= 1500,
+            is_optimal: cur_num >= target_num,
             current: cur,
-            target: "1500".into(),
+            target: target_num.to_string(),
             safe: true,
-            note: "Batches disk flushes (15s vs 5s) to cut NVMe & CPU wakeups".into(),
+            note: "Batches background disk flushes to cut NVMe & CPU wakeups".into(),
         });
     }
 
@@ -266,7 +491,7 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
         });
     }
 
-    // 8. Audio codec powersave (snd_hda_intel)
+    // 12. Audio codec powersave (snd_hda_intel)
     let hda_path = PathBuf::from("/sys/module/snd_hda_intel/parameters/power_save");
     if let Some(cur) = read_trimmed(hda_path.to_string_lossy().as_ref()) {
         let cur_num = cur.parse::<i64>().unwrap_or(0);
@@ -298,7 +523,7 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
         });
     }
 
-    // 9. PCI runtime PM (non-host-bridge devices)
+    // 13. PCI runtime PM (non-host-bridge devices)
     if let Ok(entries) = fs::read_dir("/sys/bus/pci/devices") {
         let mut pci_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         pci_paths.sort();
@@ -335,7 +560,7 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
         }
     }
 
-    // 10. USB autosuspend — strictly skips HID input devices (mice, keyboards, touchpads!)
+    // 14. USB autosuspend — strictly skips HID input devices (mice, keyboards, touchpads!)
     if let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") {
         let mut usb_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         usb_paths.sort();
@@ -371,7 +596,7 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
         }
     }
 
-    // 11. SATA link power management
+    // 15. SATA link power management
     if let Ok(entries) = fs::read_dir("/sys/class/scsi_host") {
         for e in entries.flatten() {
             let p = e.path().join("link_power_management_policy");
@@ -393,6 +618,36 @@ pub fn audit_hardware() -> Vec<HardwareTweak> {
     }
 
     tweaks
+}
+
+fn query_wifi_power_save(iface: &str) -> Option<String> {
+    let out = Command::new("iw")
+        .args(["dev", iface, "get", "power_save"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Power save:") {
+            return Some(rest.trim().to_lowercase());
+        }
+    }
+    None
+}
+
+fn set_wifi_power_save(iface: &str, state: &str) -> Result<(), String> {
+    let out = Command::new("iw")
+        .args(["dev", iface, "set", "power_save", state])
+        .output()
+        .map_err(|e| format!("iw {iface}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("iw {iface}: {err}"))
+    }
 }
 
 fn load_or_empty_snapshot(snapshot_path: &Path) -> TweakSnapshot {
@@ -420,14 +675,46 @@ fn apply_one_internal(tw: &HardwareTweak, snapshot: &mut TweakSnapshot) -> Resul
     if tw.id == "cpu-governor" {
         return write_all_cpus_cpufreq("scaling_governor", &tw.target, snapshot);
     }
+    if tw.id == "cpu-min-freq" {
+        return write_all_cpus_min_freq(snapshot);
+    }
     if tw.id == "cpu-epp" {
-        // If governor is currently `performance`, switch to `powersave` first so EPP write succeeds on amd-pstate-epp
         let cur_gov = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
             .unwrap_or_default();
         if cur_gov == "performance" {
             let _ = write_all_cpus_cpufreq("scaling_governor", "powersave", snapshot);
         }
         return write_all_cpus_cpufreq("energy_performance_preference", &tw.target, snapshot);
+    }
+    if tw.id == "cpu-boost" {
+        let key = tw.path.to_string_lossy().to_string();
+        let prev = read_trimmed(&key).unwrap_or_else(|| "1".into());
+        snapshot.values.entry(key).or_insert(prev);
+        let raw = if tw.target == "on" { "1" } else { "0" };
+        return fs::write(&tw.path, format!("{raw}\n")).map_err(|e| format!("{}: {e}", tw.id));
+    }
+    if tw.id == "cpu-boost-intel" {
+        let key = tw.path.to_string_lossy().to_string();
+        let prev = read_trimmed(&key).unwrap_or_else(|| "0".into());
+        snapshot.values.entry(key).or_insert(prev);
+        let raw = if tw.target == "on" { "0" } else { "1" };
+        return fs::write(&tw.path, format!("{raw}\n")).map_err(|e| format!("{}: {e}", tw.id));
+    }
+    if tw.id.starts_with("display-abm-") {
+        let key = tw.path.to_string_lossy().to_string();
+        let prev = read_trimmed(&key).unwrap_or_else(|| "0".into());
+        snapshot.values.entry(key).or_insert(prev);
+        let lvl = tw
+            .target
+            .strip_prefix("level ")
+            .unwrap_or(&tw.target)
+            .trim();
+        return fs::write(&tw.path, format!("{lvl}\n")).map_err(|e| format!("{}: {e}", tw.id));
+    }
+    if let Some(iface) = tw.id.strip_prefix("wifi-ps-") {
+        let key = format!("iw:{iface}");
+        snapshot.values.entry(key).or_insert(tw.current.clone());
+        return set_wifi_power_save(iface, &tw.target);
     }
 
     let key = tw.path.to_string_lossy().to_string();
@@ -466,6 +753,37 @@ fn write_all_cpus_cpufreq(
     }
 }
 
+fn write_all_cpus_min_freq(snapshot: &mut TweakSnapshot) -> Result<(), String> {
+    let mut ok_any = false;
+    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let hw_p = e.path().join("cpufreq/cpuinfo_min_freq");
+            let set_p = e.path().join("cpufreq/scaling_min_freq");
+            if let (Some(hw_min), Some(prev)) = (
+                read_trimmed(hw_p.to_string_lossy().as_ref()),
+                read_trimmed(set_p.to_string_lossy().as_ref()),
+            ) {
+                snapshot
+                    .values
+                    .entry(set_p.to_string_lossy().to_string())
+                    .or_insert(prev);
+                if fs::write(&set_p, format!("{hw_min}\n")).is_ok() {
+                    ok_any = true;
+                }
+            }
+        }
+    }
+    if ok_any {
+        Ok(())
+    } else {
+        Err("scaling_min_freq: permission denied (need sudo)".into())
+    }
+}
+
 /// Apply a single selected safe tweak after recording its original value in the snapshot.
 pub fn apply_single_tweak(tw: &HardwareTweak, snapshot_path: &Path) -> Result<()> {
     if !tw.safe {
@@ -477,10 +795,17 @@ pub fn apply_single_tweak(tw: &HardwareTweak, snapshot_path: &Path) -> Result<()
     Ok(())
 }
 
-/// Apply all safe, non-optimal hardware tweaks after snapshotting original values.
-/// Returns `(applied_count, skipped_or_err_messages)`.
+/// Apply all safe, non-optimal hardware tweaks in Balanced mode.
 pub fn apply_safe_tweaks(snapshot_path: &Path) -> Result<(usize, Vec<String>)> {
-    let tweaks = audit_hardware();
+    apply_safe_tweaks_for_mode(snapshot_path, OptimizeMode::Balanced)
+}
+
+/// Apply all safe, non-optimal hardware tweaks for the given mode (Balanced or Endurance).
+pub fn apply_safe_tweaks_for_mode(
+    snapshot_path: &Path,
+    mode: OptimizeMode,
+) -> Result<(usize, Vec<String>)> {
+    let tweaks = audit_hardware_for_mode(mode);
     let mut snapshot = load_or_empty_snapshot(snapshot_path);
 
     let mut applied = 0usize;
@@ -500,19 +825,25 @@ pub fn apply_safe_tweaks(snapshot_path: &Path) -> Result<(usize, Vec<String>)> {
     Ok((applied, notes))
 }
 
-/// Restore all sysfs knobs from a previously saved snapshot.
+/// Restore all sysfs & Wi-Fi knobs from a previously saved snapshot.
 pub fn restore_snapshot(snapshot_path: &Path) -> Result<(usize, Vec<String>)> {
     let text = fs::read_to_string(snapshot_path)
         .with_context(|| format!("no snapshot found at {}", snapshot_path.display()))?;
     let snap: TweakSnapshot = serde_json::from_str(&text)?;
 
-    // Restore CPU scaling_governor entries before EPP entries so performance EPP writes succeed
     let mut ordered: Vec<(String, String)> = snap.values.into_iter().collect();
     ordered.sort_by_key(|(k, _)| if k.contains("scaling_governor") { 0 } else { 1 });
 
     let mut restored = 0usize;
     let mut errs = Vec::new();
     for (path, val) in ordered {
+        if let Some(iface) = path.strip_prefix("iw:") {
+            match set_wifi_power_save(iface, &val) {
+                Ok(_) => restored += 1,
+                Err(e) => errs.push(e),
+            }
+            continue;
+        }
         match fs::write(&path, format!("{val}\n")) {
             Ok(_) => restored += 1,
             Err(e) => errs.push(format!("{path}: {e}")),
@@ -523,7 +854,7 @@ pub fn restore_snapshot(snapshot_path: &Path) -> Result<(usize, Vec<String>)> {
 
 /// Generate zero-daemon persistent systemd unit + udev rules for verified safe tweaks,
 /// optionally including a `wattdog-sched.service` for the in-kernel sched_ext NN.
-pub fn generate_systemd_export(with_sched: bool) -> String {
+pub fn generate_systemd_export(with_sched: bool, endurance: bool) -> String {
     let exe_path = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
@@ -549,6 +880,9 @@ pub fn generate_systemd_export(with_sched: bool) -> String {
         }
     }
 
+    let opt_flag = if endurance { " --endurance" } else { "" };
+    let prof_flag = if endurance { "endurance" } else { "auto" };
+
     let tune_service = format!(
         r#"
 # /etc/systemd/system/wattdog-tune.service
@@ -558,7 +892,7 @@ After=multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart={exe_path} optimize --apply
+ExecStart={exe_path} optimize --apply{opt_flag}
 RemainAfterExit=yes
 
 [Install]
@@ -576,7 +910,7 @@ After=multi-user.target
 
 [Service]
 Type=simple
-ExecStart={exe_path} run --profile auto
+ExecStart={exe_path} run --profile {prof_flag}
 Restart=on-failure
 RestartSec=3
 AmbientCapabilities=CAP_BPF CAP_SYS_ADMIN CAP_PERFMON

@@ -378,35 +378,40 @@ static __always_inline void record_nn_xray(
 }
 
 /*
- * Energy-aware LLC + SMT core packing.
+ * Energy-aware LLC + SMT core packing with optional Soft Core Parking (`active_cpu_cap`).
  * Consolidates onto an already-awake physical core (SMT sibling) in the same LLC,
- * or lowest-index idle CPU in the same LLC so upper cores remain in deep C3 sleep.
+ * or lowest-index idle CPU inside `scan_limit` so upper cores stay undisturbed in deep C3/C6.
  */
 static __always_inline s32 pick_packed_cpu(
     struct task_struct *p,
     s32 prev_cpu,
     u32 nr_cpus,
-    bool *is_idle)
+    u32 active_cpu_cap,
+    bool *is_idle,
+    bool *kept_in_cap)
 {
     s32 prev_llc = get_llc_id(prev_cpu);
+    u32 full_limit = nr_cpus > MAX_PACK_SCAN ? MAX_PACK_SCAN : nr_cpus;
+    u32 cap_limit = (active_cpu_cap > 0 && active_cpu_cap < full_limit)
+        ? active_cpu_cap
+        : full_limit;
 
-    /* 1. If prev_cpu is idle and its SMT sibling is already awake, reuse it (L1/L2 warm + 0 core wakes) */
-    s32 prev_sib = get_smt_sibling(prev_cpu);
-    struct cpu_rt_state *prev_sib_st = get_cpu_state(prev_sib);
-    if (prev_sib_st && prev_sib_st->is_busy &&
-        bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
-        scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
-        *is_idle = true;
-        return prev_cpu;
+    /* 1. If prev_cpu is within our parking cluster, idle, and its SMT sibling is busy -> reuse */
+    if (prev_cpu >= 0 && (u32)prev_cpu < cap_limit) {
+        s32 prev_sib = get_smt_sibling(prev_cpu);
+        struct cpu_rt_state *prev_sib_st = get_cpu_state(prev_sib);
+        if (prev_sib_st && prev_sib_st->is_busy &&
+            bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
+            scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
+            *is_idle = true;
+            *kept_in_cap = active_cpu_cap > 0;
+            return prev_cpu;
+        }
     }
 
-    u32 limit = nr_cpus;
-    if (limit > MAX_PACK_SCAN)
-        limit = MAX_PACK_SCAN;
-
     u32 c;
-    /* 2. Scan for an idle CPU in the same LLC whose physical core sibling is already busy */
-    bpf_for(c, 0, limit) {
+    /* 2. Scan inside cap_limit for an idle CPU in the same LLC whose SMT sibling is already busy */
+    bpf_for(c, 0, cap_limit) {
         struct wattdog_cpu_topo *topo = get_cpu_topo((s32)c);
         if (!topo || topo->llc_id != prev_llc)
             continue;
@@ -415,24 +420,36 @@ static __always_inline s32 pick_packed_cpu(
             bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
             scx_bpf_test_and_clear_cpu_idle((s32)c)) {
             *is_idle = true;
+            *kept_in_cap = active_cpu_cap > 0;
             return (s32)c;
         }
     }
 
-    /* 3. Pack onto the lowest-index idle CPU in the same LLC to keep upper cores in C3 */
-    bpf_for(c, 0, limit) {
+    /* 3. Pack onto the lowest-index idle CPU inside cap_limit to keep upper cores in deep C3 */
+    bpf_for(c, 0, cap_limit) {
         struct wattdog_cpu_topo *topo = get_cpu_topo((s32)c);
         if (topo && topo->llc_id != prev_llc)
             continue;
         if (bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
             scx_bpf_test_and_clear_cpu_idle((s32)c)) {
             *is_idle = true;
+            *kept_in_cap = active_cpu_cap > 0;
             return (s32)c;
         }
     }
 
-    /* 4. Cross-LLC fallback: lowest-index idle CPU anywhere */
-    bpf_for(c, 0, limit) {
+    /* 4. If soft core-parking is active and all capped cores are busy, keep task queued on CPU 0..cap
+     *    when system load is still light instead of waking a deep-C3 core; otherwise spill over. */
+    if (active_cpu_cap > 0 && cap_limit < full_limit) {
+        s32 qlen = scx_bpf_dsq_nr_queued(SHARED_DSQ);
+        if (qlen < 2 && bpf_cpumask_test_cpu(0, p->cpus_ptr)) {
+            *kept_in_cap = true;
+            return (prev_cpu >= 0 && (u32)prev_cpu < cap_limit) ? prev_cpu : 0;
+        }
+    }
+
+    /* 5. Spillover: lowest-index idle CPU across full system */
+    bpf_for(c, 0, full_limit) {
         if (bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
             scx_bpf_test_and_clear_cpu_idle((s32)c)) {
             *is_idle = true;
@@ -539,11 +556,19 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             record_nn_xray(st, feat, out, slice_ns);
         }
 
-        /* Execute the NN's pack-vs-spread routing decision */
+        /* Execute the NN's pack-vs-spread routing decision (with Soft Core Parking when active_cpu_cap > 0) */
         s32 qlen = scx_bpf_dsq_nr_queued(SHARED_DSQ);
-        if (pack_bias > 0 && qlen < 4) {
-            cpu = pick_packed_cpu(p, prev_cpu, ctrl->nr_cpus, &is_idle);
+        u32 cap = ctrl->active_cpu_cap;
+        bool lat_calm = !prev_st || ctrl->lat_guard_ns == 0 ||
+            prev_st->ewma_lat_us < ((ctrl->lat_guard_ns >> 10) >> 1);
+        bool force_endurance_pack = (cap > 0 && qlen < 3 && lat_calm && pack_bias > -384);
+
+        if ((pack_bias > 0 && qlen < 4) || force_endurance_pack) {
+            bool kept_in_cap = false;
+            cpu = pick_packed_cpu(p, prev_cpu, ctrl->nr_cpus, cap, &is_idle, &kept_in_cap);
             packed_decision = true;
+            if (kept_in_cap && st)
+                st->parked_saves++;
         } else {
             cpu = pick_spread_cpu(p, prev_cpu, wake_flags, &is_idle);
             packed_decision = false;
@@ -603,12 +628,14 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
 
     scx_bpf_dsq_insert_vtime(p, SHARED_DSQ, slice_ns, vtime, enq_flags);
 
-    /* Preempt kick: if an urgent interactive task waits behind batch work, kick prev_cpu */
+    /* Preempt kick: only when urgent interactive task waits behind heavy compute
+     * (suppressed in soft core-parking endurance mode unless queue builds up). */
     if (ctrl && ctrl->nn_enabled && (is_interactive || p->scx.weight > 150)) {
         s32 qlen = scx_bpf_dsq_nr_queued(SHARED_DSQ);
         s32 prev_cpu = scx_bpf_task_cpu(p);
         struct cpu_rt_state *cst = get_cpu_state(prev_cpu);
-        if (qlen <= 4 && cst && cst->is_busy && cst->cur_task_duty > 640) {
+        bool allow_kick = (ctrl->active_cpu_cap == 0) ? (qlen <= 4) : (qlen >= 2 && qlen <= 4);
+        if (allow_kick && cst && cst->is_busy && cst->cur_task_duty > 768) {
             scx_bpf_kick_cpu(prev_cpu, SCX_KICK_PREEMPT);
             struct wattdog_cpu_stats *st = get_cpu_stats();
             if (st)

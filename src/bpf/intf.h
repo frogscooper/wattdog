@@ -25,23 +25,6 @@ typedef int64_t s64;
  * Quantized Q10 fixed-point MLP: 10 -> 16 (branchless ReLU) -> 3
  * Total parameters: 10*16 + 16 + 16*3 + 3 = 227 s32 weights.
  * Value 1024 represents 1.0.
- *
- * Inputs (all Q10 [0..1024]):
- *   0: cpu_util        (idle-decayed + in-flight CPU utilization EWMA)
- *   1: runq_pressure   (global shared DSQ depth pressure)
- *   2: wake_rate       (per-CPU wakeup rate EWMA)
- *   3: task_duty       (task burst duty ratio: short burst -> 0, compute -> 1024)
- *   4: recent_lat      (recent scheduling latency EWMA, 0..4ms -> 0..1024)
- *   5: active_ratio    (fraction of system CPUs currently active)
- *   6: sibling_busy    (1024 if SMT sibling is busy, else 0)
- *   7: is_sync_wake    (synchronous or short-interactive wakeup hint)
- *   8: power_pressure  (live AC/Battery + thermal headroom signal from userspace)
- *   9: task_prio       (normalized task priority weight: nice +19 -> 0, 0 -> 512, -20 -> 1024)
- *
- * Outputs (Q10):
- *   0: perf_delta      (centered at +512 -> mapped into [perf_min .. perf_max])
- *   1: pack_bias       (>0 packs onto awake cores for C3 savings, <=0 spreads for p99)
- *   2: slice_delta     (centered at +512 -> mapped into [slice_min_ns .. slice_max_ns])
  */
 struct wattdog_nn_weights {
     s32 w1[WATTDOG_NN_HIDDEN][WATTDOG_NN_IN];
@@ -71,12 +54,12 @@ struct wattdog_nn_ctrl {
     u32 perf_min;        /* Minimum SCX cpuperf target [64..1024] */
     u32 perf_max;        /* Maximum SCX cpuperf target [64..1024] */
     u64 lat_guard_ns;    /* Hard latency guardrail; exceeds -> force boost + spread */
-    u64 slice_min_ns;    /* Minimum dynamic timeslice in ns (e.g. 1.5 ms) */
-    u64 slice_max_ns;    /* Maximum dynamic timeslice in ns (e.g. 10 ms) */
+    u64 slice_min_ns;    /* Minimum dynamic timeslice in ns */
+    u64 slice_max_ns;    /* Maximum dynamic timeslice in ns */
     u32 power_pressure;  /* Live AC/Battery + thermal pressure [0..1024] */
+    u32 active_cpu_cap;  /* Soft core-parking ceiling (0 = unlimited; e.g. 4 = pack onto CPUs 0..3) */
     u32 generation;      /* Online CMA-ES generation counter */
     u32 nr_cpus;         /* Online CPU count */
-    u32 pad;
 };
 
 /*
@@ -86,6 +69,7 @@ struct wattdog_cpu_stats {
     u64 dispatches;
     u64 packed;
     u64 spread;
+    u64 parked_saves;    /* Wakeups kept inside active_cpu_cap without waking deep-C3 cores */
     u64 nn_inferences;
     u64 perf_sum;
     u64 perf_samples;

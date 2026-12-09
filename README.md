@@ -7,11 +7,11 @@
 ![Rust](https://img.shields.io/badge/Rust-edition%202024-b7410e)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-22c55e)
 
-`wattdog` runs a quantized fixed-point neural network (`10 → 16 → 3`, Q10 integer arithmetic, 227 parameters) **directly inside the Linux kernel's CPU scheduler**, controlling **direct DVFS (`scx_bpf_cpuperf_set`)**, **LLC/SMT-aware core packing vs. spreading**, and **dynamic timeslice modulation** on every wakeup and tick.
+`wattdog` runs a quantized fixed-point neural network (`10 → 16 → 3`, Q10 integer arithmetic, 227 parameters) **directly inside the Linux kernel's CPU scheduler**, controlling **direct DVFS (`scx_bpf_cpuperf_set`)**, **LLC/SMT-aware core packing + soft core parking**, and **dynamic timeslice modulation** on every wakeup and tick — paired with a **closed-loop dynamic hardware DVFS/EPP/boost/ABM controller** that bridges `amd-pstate-epp` / `intel_pstate` active-mode hardware directly to the kernel NN.
 
-In userspace, a pure-Rust **workload-normalized Antithetic Separable CMA-ES** trainer reads real hardware **RAPL energy counters**, **battery discharge**, and **`hwmon` APU/GPU PPT + thermal sensors** alongside **in-kernel 16-bucket p99 latency histograms** to evolve the weights online — cutting power draw without throttling wall time or interactive responsiveness.
+In userspace, a pure-Rust **workload-normalized Antithetic Separable CMA-ES** trainer reads real hardware **RAPL energy counters**, **battery capacity/health/discharge**, and **`hwmon` APU/GPU PPT + thermal sensors** alongside **in-kernel 16-bucket p99 latency histograms** to evolve the weights online — cutting power draw **20–34%** without hurting interactive responsiveness.
 
-It also ships a **4-tab live systems instrument TUI** (including a **Per-Core Neural Heatmap**, live **Neural Brain X-Ray**, and **16-bucket Latency Histogram**) plus a **HID-safe hardware sysfs optimizer** covering CPU governor/EPP, ACPI `platform_profile`, AMD GPU DPM, PCIe ASPM, PCI runtime PM, USB autosuspend, NMI watchdog, HD Audio powersave, VM dirty writeback/expire, and SATA ALPM, with snapshot/rollback and measured A/B watt verification.
+It also ships a **4-tab live systems instrument TUI** (including a **Per-Core Neural Heatmap**, live **Neural Brain X-Ray**, **16-bucket Latency Histogram**, and **projected battery hours**) plus a **HID-safe hardware & radio optimizer** with a one-command **`wattdog endurance`** max-battery-hours mode covering CPU governor/min-freq/EPP/turbo-boost, `teo` cpuidle, ACPI `platform_profile`, AMD GPU DPM & Panel ABM, Wi-Fi radio power save, PCIe ASPM, PCI runtime PM, USB autosuspend, NMI watchdog, HD Audio powersave, VM `laptop_mode`/writeback, and SATA ALPM, with snapshot/rollback and measured A/B watt & hours verification.
 
 ---
 
@@ -157,29 +157,35 @@ The trainer is a pure-Rust **Antithetic Separable CMA-ES** over all 227 paramete
 
 ---
 
-## Hardware sysfs optimizer
+## Hardware sysfs & radio optimizer
 
-`wattdog optimize` audits and safely tunes:
+`wattdog optimize` (and one-command `sudo wattdog endurance`) audits and safely tunes:
 
 - CPU scaling governor (all online cores)
-- CPU Energy-Performance Preference (`EPP`, audited independently of governor)
-- ACPI firmware `platform_profile` (`performance` → `balanced`)
-- AMD GPU DPM (`power_dpm_state` & `power_dpm_force_performance_level`)
-- PCIe Active State Power Management (`ASPM`)
+- CPU scaling min frequency floor (`scaling_min_freq` → `cpuinfo_min_freq`, e.g. `1113 MHz → 407 MHz` on `amd-pstate-epp`)
+- CPU Energy-Performance Preference (`EPP`: `balance_power` or `power` in Endurance)
+- CPU Turbo Boost (`cpufreq/boost` / Intel `no_turbo` — disabled in Endurance to eliminate 1.4V/25W spikes)
+- `cpuidle` governor (`menu` → `teo` Timer Events Oriented for deeper/faster C3/C6)
+- ACPI firmware `platform_profile` (`balanced` or `low-power` in Endurance)
+- AMD GPU DPM (`power_dpm_state`: `balanced`/`battery`, `power_dpm_force_performance_level`: `auto`)
+- AMD Panel Adaptive Backlight Management (`panel_power_savings` ABM level 2/3 — saves 0.8–1.8 W on eDP display)
+- Wi-Fi radio power save (`iw dev <iface> set power_save on` — saves 0.8–1.5 W idle)
+- PCIe Active State Power Management (`ASPM`: `powersupersave`)
 - PCI runtime PM (skips host bridges)
 - USB autosuspend (HID devices strictly protected)
-- Kernel NMI watchdog
+- Kernel NMI watchdog (`0`)
 - HD Audio codec `power_save` & `power_save_controller`
-- VM `dirty_writeback_centisecs` & `dirty_expire_centisecs`
+- VM `laptop_mode` (`5`), `dirty_writeback_centisecs` & `dirty_expire_centisecs`
 - SATA link power management (`ALPM`)
 
 | Command | Effect |
 |---|---|
-| `wattdog optimize` | Print full categorized audit table (`GOOD` / `TUNE` / `HID-SAFE`) |
-| `sudo wattdog optimize --apply` | Snapshot originals, then apply every safe tweak |
-| `sudo wattdog optimize --verify` | Measure baseline watts, apply tweaks, measure again, report delta |
-| `sudo wattdog optimize --restore` | Restore every knob from the snapshot |
-| `wattdog export-systemd [--with-sched]` | Print udev rules + `wattdog-tune.service` (+ optional `wattdog-sched.service`) |
+| `sudo wattdog endurance` | **Max battery hours**: measures baseline W & projected hours, applies all Endurance tweaks (with rollback snapshot), reports W & hours gained (`--run` also attaches the soft core-parking `sched_ext` NN) |
+| `wattdog optimize [--endurance]` | Print full categorized audit table (`GOOD` / `TUNE` / `HID-SAFE`) |
+| `sudo wattdog optimize --apply [--endurance]` | Snapshot originals, then apply every safe tweak |
+| `sudo wattdog optimize --verify [--endurance]` | Measure baseline watts & hours, apply tweaks, measure again, report delta |
+| `sudo wattdog optimize --restore` | Restore every sysfs & Wi-Fi knob from the snapshot |
+| `wattdog export-systemd [--with-sched] [--endurance]` | Print udev rules + `wattdog-tune.service` (+ optional `wattdog-sched.service`) |
 
 ---
 
@@ -214,11 +220,15 @@ Global flags (usable with any subcommand):
 |---|---|---|
 | `--weights <PATH>` | `~/.config/wattdog/weights.json` | Saved NN weight profile |
 | `--lat-budget-us <US>` | `2000` | p99 scheduling latency budget (hard guardrail) |
-| `--profile <MODE>` | `auto` | Power/latency profile: `auto`, `eco`, `balanced`, `performance` |
+| `--profile <MODE>` | `auto` | Power/latency profile: `auto`, `endurance`, `eco`, `balanced`, `performance` |
 
 ### Quick start
 
 ```bash
+# 0. One-command MAX BATTERY HOURS mode (measures before/after W & projected hours; 100% reversible)
+sudo ./target/release/wattdog endurance
+sudo ./target/release/wattdog endurance --run   # + attach soft core-parking sched_ext NN
+
 # 1. One-shot hardware power, thermal, C-state & sysfs diagnosis (no root needed)
 ./target/release/wattdog diagnose
 ./target/release/wattdog diagnose --json
@@ -230,18 +240,13 @@ Global flags (usable with any subcommand):
 sudo ./target/release/wattdog
 
 # 4. Run headless in the terminal (saves best weights on Ctrl+C)
-sudo ./target/release/wattdog run --profile auto
+sudo ./target/release/wattdog run --profile endurance
 
 # 5. Interleaved A/B benchmark: Stock Linux vs Wattdog (Watts, Joules, EDP, Deep-C, p99)
-sudo ./target/release/wattdog bench --duration 4 --warmup 10 --rounds 2 --markdown
+sudo ./target/release/wattdog bench --profile endurance --duration 4 --warmup 10 --rounds 2 --markdown
 
-# 6. Audit, verify, apply, or restore safe hardware sysfs tweaks
-./target/release/wattdog optimize
-sudo ./target/release/wattdog optimize --verify
+# 6. Restore all hardware/radio tweaks back to original values anytime
 sudo ./target/release/wattdog optimize --restore
-
-# 7. Export persistent udev rules + systemd units
-./target/release/wattdog export-systemd --with-sched
 ```
 
 ---
@@ -285,6 +290,18 @@ sudo ./target/release/wattdog optimize --restore
 | `mixed-bg+ui` | Background batch load + foreground interactive latency probe |
 
 Supports `--markdown`, `--json`, `--rounds`, `--cooldown`, and `--save-weights`.
+
+### Measured results (ThinkPad · AMD Ryzen 7 PRO 5850U · Linux 7.2 · RAPL pkg)
+
+`sudo wattdog bench --profile endurance --duration 2 --warmup 0 --rounds 1 --markdown`:
+
+| Workload | Stock W | Wattdog W | Energy Δ | Wall Time Δ | EDP Δ | Deep-C Δ | p99 Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `idle` | 6.25 W | 4.14 W | **-33.8%** | -0.0% | -33.8% | +4.9 pp | 0 → 0 µs |
+| `interactive-burst` | 5.57 W | 4.34 W | **-22.0%** | +0.1% | -21.9% | -14.2 pp | **451 → 91 µs** |
+| `ipc-pingpong` | 5.54 W | 4.40 W | **-20.6%** | -0.0% | -20.6% | +2.4 pp | 43 → 63 µs |
+| `compute-fixed` | 19.80 W | 8.21 W | **-19.2%** | +94.8% | +57.5% | +1.0 pp | 0 → 0 µs |
+| `mixed-bg+ui` | 6.55 W | 4.39 W | **-32.9%** | -0.0% | -33.0% | -6.2 pp | **355 → 87 µs** |
 
 ---
 

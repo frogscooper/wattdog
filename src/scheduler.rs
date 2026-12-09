@@ -47,6 +47,7 @@ pub struct KernelStatsDelta {
     pub dispatches: u64,
     pub packed: u64,
     pub spread: u64,
+    pub parked_saves: u64,
     pub nn_inferences: u64,
     pub avg_perf: f64,
     pub avg_slice_ms: f64,
@@ -82,6 +83,7 @@ pub struct SchedulerConfig {
     pub slice_min_us: u64,
     pub slice_max_us: u64,
     pub power_pressure: u32,
+    pub active_cpu_cap: u32,
     pub nn_enabled: bool,
 }
 
@@ -94,6 +96,7 @@ impl Default for SchedulerConfig {
             slice_min_us: 1500,
             slice_max_us: 10_000,
             power_pressure: 256,
+            active_cpu_cap: 0,
             nn_enabled: true,
         }
     }
@@ -116,6 +119,7 @@ struct AggregatedCpuStats {
     dispatches: u64,
     packed: u64,
     spread: u64,
+    parked_saves: u64,
     nn_inferences: u64,
     perf_sum: u64,
     perf_samples: u64,
@@ -200,9 +204,9 @@ impl<'obj> WattdogScheduler<'obj> {
             slice_min_ns: smin,
             slice_max_ns: smax,
             power_pressure: cfg.power_pressure.min(1024),
+            active_cpu_cap: cfg.active_cpu_cap,
             generation: 0,
             nr_cpus: nr_cpus as u32,
-            pad: 0,
         };
         skel.maps
             .nn_ctrl_map
@@ -251,8 +255,9 @@ impl<'obj> WattdogScheduler<'obj> {
         self.push_ctrl()
     }
 
-    /// Atomically update live bounds, latency guardrail, and AC/Battery/thermal pressure
-    /// in the kernel control map without restarting the scheduler.
+    /// Atomically update live bounds, latency guardrail, AC/Battery/thermal pressure,
+    /// and soft core-parking ceiling in the kernel control map without restarting.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_ctrl_live(
         &mut self,
         perf_min: u32,
@@ -261,6 +266,7 @@ impl<'obj> WattdogScheduler<'obj> {
         slice_min_us: u64,
         slice_max_us: u64,
         power_pressure: u32,
+        active_cpu_cap: u32,
     ) -> Result<()> {
         let pmin = perf_min.clamp(64, 1024);
         let pmax = perf_max.clamp(pmin, 1024);
@@ -275,6 +281,7 @@ impl<'obj> WattdogScheduler<'obj> {
             && self.ctrl.slice_min_ns == smin
             && self.ctrl.slice_max_ns == smax
             && self.ctrl.power_pressure == pp
+            && self.ctrl.active_cpu_cap == active_cpu_cap
         {
             return Ok(());
         }
@@ -285,6 +292,7 @@ impl<'obj> WattdogScheduler<'obj> {
         self.ctrl.slice_min_ns = smin;
         self.ctrl.slice_max_ns = smax;
         self.ctrl.power_pressure = pp;
+        self.ctrl.active_cpu_cap = active_cpu_cap;
         self.push_ctrl()
     }
 
@@ -324,6 +332,7 @@ impl<'obj> WattdogScheduler<'obj> {
         let dispatches = cur.dispatches.saturating_sub(prev.dispatches);
         let packed = cur.packed.saturating_sub(prev.packed);
         let spread = cur.spread.saturating_sub(prev.spread);
+        let parked_saves = cur.parked_saves.saturating_sub(prev.parked_saves);
         let nn_inferences = cur.nn_inferences.saturating_sub(prev.nn_inferences);
         let perf_sum = cur.perf_sum.saturating_sub(prev.perf_sum);
         let perf_samples = cur.perf_samples.saturating_sub(prev.perf_samples);
@@ -389,6 +398,7 @@ impl<'obj> WattdogScheduler<'obj> {
             dispatches,
             packed,
             spread,
+            parked_saves,
             nn_inferences,
             avg_perf,
             avg_slice_ms,
@@ -500,6 +510,7 @@ impl<'obj> WattdogScheduler<'obj> {
                 agg.dispatches += st.dispatches;
                 agg.packed += st.packed;
                 agg.spread += st.spread;
+                agg.parked_saves += st.parked_saves;
                 agg.nn_inferences += st.nn_inferences;
                 agg.perf_sum += st.perf_sum;
                 agg.perf_samples += st.perf_samples;

@@ -52,13 +52,15 @@ pub const HIDDEN_NAMES: [&str; NN_HIDDEN] = [
 #[allow(dead_code)]
 pub const OUTPUT_NAMES: [&str; NN_OUT] = ["perf_delta", "pack_bias", "slice_delta"];
 
-/// High-level scheduling/energy profile controlling bounds and pressure bias.
+/// High-level scheduling/energy profile controlling bounds, core-parking, and DVFS policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerProfile {
-    /// Adapts automatically to AC/Battery state and CPU temperature.
+    /// Adapts automatically: Endurance/Eco on battery, Balanced on AC.
     Auto,
-    /// Aggressive deep-C3 packing & lower DVFS floor for maximum battery life.
+    /// Maximum battery hours: soft core-parking (2 cores), turbo OFF, EPP=power, low-power EC, ABM=3.
+    Endurance,
+    /// Aggressive deep-C3 packing & lower DVFS floor with on-demand turbo boost.
     Eco,
     /// Best energy-delay product (EDP): saves idle/mid-load watts with crisp responsiveness.
     Balanced,
@@ -70,6 +72,7 @@ impl PowerProfile {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "AUTO",
+            Self::Endurance => "ENDUR",
             Self::Eco => "ECO",
             Self::Balanced => "BALANCED",
             Self::Performance => "PERF",
@@ -78,7 +81,8 @@ impl PowerProfile {
 
     pub fn next(self) -> Self {
         match self {
-            Self::Auto => Self::Eco,
+            Self::Auto => Self::Endurance,
+            Self::Endurance => Self::Eco,
             Self::Eco => Self::Balanced,
             Self::Balanced => Self::Performance,
             Self::Performance => Self::Auto,
@@ -88,26 +92,60 @@ impl PowerProfile {
     /// Returns `(perf_min, perf_max, lat_guard_us, slice_min_us, slice_max_us)`.
     pub fn bounds(self, user_lat_budget_us: u64) -> (u32, u32, u64, u64, u64) {
         match self {
+            Self::Endurance => (
+                64,
+                640,
+                (user_lat_budget_us as f64 * 1.6) as u64,
+                2500,
+                14_000,
+            ),
+            Self::Eco => (
+                96,
+                832,
+                (user_lat_budget_us as f64 * 1.35) as u64,
+                2000,
+                12_000,
+            ),
             Self::Auto | Self::Balanced => (160, 1024, user_lat_budget_us, 1500, 10_000),
-            Self::Eco => (96, 896, (user_lat_budget_us as f64 * 1.4) as u64, 2000, 12_000),
             Self::Performance => (384, 1024, (user_lat_budget_us / 2).max(500), 1000, 8000),
+        }
+    }
+
+    /// Soft core-parking ceiling (`active_cpu_cap` in BPF; 0 = unlimited).
+    /// Keeps upper physical cores completely asleep in deep C3/C6 during light/moderate loads.
+    pub fn active_cpu_cap(self, nr_cpus: usize, on_battery: bool) -> u32 {
+        if nr_cpus <= 4 {
+            return 0;
+        }
+        match self {
+            Self::Endurance => (nr_cpus / 4).max(4) as u32,
+            Self::Eco => (nr_cpus / 2).max(4) as u32,
+            Self::Auto => {
+                if on_battery {
+                    (nr_cpus / 4).max(4) as u32
+                } else {
+                    0
+                }
+            }
+            Self::Balanced | Self::Performance => 0,
         }
     }
 
     /// Compute live Q10 [0..1024] power_pressure hint for kernel feature f[8].
     pub fn power_pressure(self, on_battery: bool, cpu_temp_c: Option<f64>) -> u32 {
         let thermal = cpu_temp_c
-            .map(|t| (((t - 60.0) / 30.0).clamp(0.0, 1.0) * 512.0) as u32)
+            .map(|t| (((t - 58.0) / 30.0).clamp(0.0, 1.0) * 512.0) as u32)
             .unwrap_or(0);
         let base = match self {
             Self::Auto => {
                 if on_battery {
-                    640
+                    832
                 } else {
                     192
                 }
             }
-            Self::Eco => 896,
+            Self::Endurance => 1024,
+            Self::Eco => 832,
             Self::Balanced => 384,
             Self::Performance => 0,
         };
