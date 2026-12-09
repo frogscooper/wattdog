@@ -116,6 +116,10 @@ struct task_ctx {
     u32 last_quarantined;
     u32 sync_wake;
     u32 tgid_counted;
+    s32 cached_urgency;
+    s32 last_urgency;
+    u32 cpu_bound_ewma;
+    s32 nn_recur_state;
     u32 pad;
 };
 
@@ -169,11 +173,24 @@ static __always_inline u32 clamp_u32(u32 v, u32 lo, u32 hi)
 static __always_inline s32 relu_branchless(s32 x)
 {
     /* Force arithmetic shift + mask without Clang synthesizing `if (x > 0)` inside bpf_for,
-     * which otherwise explodes BPF verifier branch states by 2^NN_HIDDEN! */
+     * which otherwise explodes BPF verifier branch states by 2^NN_PAIRS! */
     barrier_var(x);
     s32 mask = ~(x >> 31);
     barrier_var(mask);
     s32 res = x & mask;
+    barrier_var(res);
+    return res;
+}
+
+static __always_inline s32 clamp_gate_branchless(s32 x)
+{
+    /* Branchless Q10 gate clamp [0..1024] for SwiGLU-style bilinear gating (zero verifier split!) */
+    s32 pos = relu_branchless(x);
+    s32 diff = WATTDOG_NN_SCALE - pos;
+    barrier_var(diff);
+    s32 over_mask = diff >> 31; /* -1 if pos > 1024, else 0 */
+    barrier_var(over_mask);
+    s32 res = (pos & ~over_mask) | (WATTDOG_NN_SCALE & over_mask);
     barrier_var(res);
     return res;
 }
@@ -283,6 +300,8 @@ struct feat_args {
     u32 tgid;
     u32 in_tick;
     u32 has_tctx;
+    u32 cpu_bound_ewma;
+    s32 nn_recur_state;
 };
 
 struct policy_out {
@@ -291,6 +310,8 @@ struct policy_out {
     u64 slice_ns;
     u32 cluster_cap;
     u32 quarantined;
+    s32 urgency;
+    s32 pad;
 };
 
 /* Per-CPU scratchpad for NN features/outputs/policy: frees ~200B of BPF stack! */
@@ -313,9 +334,9 @@ static __always_inline struct nn_scratch *get_nn_scratch(void)
     return bpf_map_lookup_elem(&nn_scratch_map, &zero);
 }
 
-static __always_inline s64 dot18_q10(const s32 *row, const s32 *x)
+static __always_inline s64 dot20_q10(const s32 *row, const s32 *x)
 {
-    /* Prevent LLVM LICM from hoisting all 18 x[i] loads across bpf_for and spilling ~280B to stack */
+    /* Prevent LLVM LICM from hoisting all 20 x[i] loads across bpf_for and spilling to stack */
     barrier_var(x);
     s64 acc = 0;
     acc += (s64)row[0]  * (s64)x[0];
@@ -336,6 +357,8 @@ static __always_inline s64 dot18_q10(const s32 *row, const s32 *x)
     acc += (s64)row[15] * (s64)x[15];
     acc += (s64)row[16] * (s64)x[16];
     acc += (s64)row[17] * (s64)x[17];
+    acc += (s64)row[18] * (s64)x[18];
+    acc += (s64)row[19] * (s64)x[19];
     return acc;
 }
 
@@ -348,28 +371,37 @@ __noinline int wattdog_nn_infer(u32 slot, struct nn_io *io)
     if (!w)
         return -1;
 
-    /* Direct linear residual skip highway (W_skip: 18 -> 4), zero inner kfunc calls,
+    /* Direct linear residual skip highway (W_skip: 20 -> 5), zero inner kfunc calls,
      * accumulating straight into per-CPU scratchpad (zero stack spills!) */
-    io->out_acc[0] = ((s64)w->b2[0] << WATTDOG_NN_SHIFT) + dot18_q10(w->w_skip[0], io->feat);
-    io->out_acc[1] = ((s64)w->b2[1] << WATTDOG_NN_SHIFT) + dot18_q10(w->w_skip[1], io->feat);
-    io->out_acc[2] = ((s64)w->b2[2] << WATTDOG_NN_SHIFT) + dot18_q10(w->w_skip[2], io->feat);
-    io->out_acc[3] = ((s64)w->b2[3] << WATTDOG_NN_SHIFT) + dot18_q10(w->w_skip[3], io->feat);
+    io->out_acc[0] = ((s64)w->b2[0] << WATTDOG_NN_SHIFT) + dot20_q10(w->w_skip[0], io->feat);
+    io->out_acc[1] = ((s64)w->b2[1] << WATTDOG_NN_SHIFT) + dot20_q10(w->w_skip[1], io->feat);
+    io->out_acc[2] = ((s64)w->b2[2] << WATTDOG_NN_SHIFT) + dot20_q10(w->w_skip[2], io->feat);
+    io->out_acc[3] = ((s64)w->b2[3] << WATTDOG_NN_SHIFT) + dot20_q10(w->w_skip[3], io->feat);
+    io->out_acc[4] = ((s64)w->b2[4] << WATTDOG_NN_SHIFT) + dot20_q10(w->w_skip[4], io->feat);
 
-    /* Non-linear 20-neuron branchless ReLU hidden layer (ZERO inner bpf_for calls -> ~0.4us!) */
+    /* Non-linear 12-pair SwiGLU-Q10 Bilinear Gated hidden layer:
+     *   h[j] = (ReLU(v[j]) * clamp01(g[j])) >> 10
+     * True second-order multiplicative interactions in 12 branchless iterations (~0.45us)! */
     u32 j;
-    bpf_for(j, 0, WATTDOG_NN_HIDDEN) {
-        s64 acc = ((s64)w->b1[j] << WATTDOG_NN_SHIFT) + dot18_q10(w->w1[j], io->feat);
-        s32 h = relu_branchless((s32)(acc >> WATTDOG_NN_SHIFT));
+    bpf_for(j, 0, WATTDOG_NN_PAIRS) {
+        s64 v_acc = ((s64)w->b1[j] << WATTDOG_NN_SHIFT) + dot20_q10(w->w1[j], io->feat);
+        s64 g_acc = ((s64)w->b1[j + WATTDOG_NN_PAIRS] << WATTDOG_NN_SHIFT)
+            + dot20_q10(w->w1[j + WATTDOG_NN_PAIRS], io->feat);
+        s32 v = relu_branchless((s32)(v_acc >> WATTDOG_NN_SHIFT));
+        s32 g = clamp_gate_branchless((s32)(g_acc >> WATTDOG_NN_SHIFT));
+        s32 h = (s32)(((s64)v * (s64)g) >> WATTDOG_NN_SHIFT);
         io->out_acc[0] += (s64)w->w2[0][j] * (s64)h;
         io->out_acc[1] += (s64)w->w2[1][j] * (s64)h;
         io->out_acc[2] += (s64)w->w2[2][j] * (s64)h;
         io->out_acc[3] += (s64)w->w2[3][j] * (s64)h;
+        io->out_acc[4] += (s64)w->w2[4][j] * (s64)h;
     }
 
     io->out[0] = clamp_s32((s32)(io->out_acc[0] >> WATTDOG_NN_SHIFT), -2048, 2048);
     io->out[1] = clamp_s32((s32)(io->out_acc[1] >> WATTDOG_NN_SHIFT), -2048, 2048);
     io->out[2] = clamp_s32((s32)(io->out_acc[2] >> WATTDOG_NN_SHIFT), -2048, 2048);
     io->out[3] = clamp_s32((s32)(io->out_acc[3] >> WATTDOG_NN_SHIFT), -2048, 2048);
+    io->out[4] = clamp_s32((s32)(io->out_acc[4] >> WATTDOG_NN_SHIFT), -2048, 2048);
     return 0;
 }
 
@@ -538,6 +570,12 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
     /* f[15]: Hardware core capacity (E-core/LITTLE ~400..700, P-core/homogeneous 1024) */
     struct wattdog_cpu_topo *cur_topo = get_cpu_topo(cpu);
     io->feat[15] = (s32)(cur_topo ? clamp_u32(cur_topo->capacity, 1, 1024) : 1024);
+
+    /* f[18]: Slice-exhaustion vs voluntary-yield EWMA (1024=pure ALU compute, 0=yields/sleeps) */
+    io->feat[18] = (s32)clamp_u32(a->cpu_bound_ewma, 0, 1024);
+
+    /* f[19]: Per-task recurrent hidden state fed back across wakeups (0..1024, 512=neutral) */
+    io->feat[19] = clamp_s32(a->nn_recur_state, 0, 1024);
     return 0;
 }
 
@@ -637,6 +675,7 @@ __noinline int wattdog_eval_policy(struct feat_args *a, struct nn_io *io, u32 tg
     s32 pack_bias = clamp_s32(io->out[1], -1024, 1024);
     u64 slice_ns = map_nn_slice(ctrl, io->out[2]);
     u32 cluster_cap = map_nn_cluster_cap(ctrl, io->out[3]);
+    s32 urgency = clamp_s32(io->out[4], -1024, 1024);
     u32 quarantined = 0;
 
     if (!a->in_tick) {
@@ -663,13 +702,20 @@ __noinline int wattdog_eval_policy(struct feat_args *a, struct nn_io *io, u32 tg
             quarantined = 1;
             pack_bias = 1024;
             perf_target = pmin;
+            urgency = -1024;
             /* Use 6ms coalesced slice for quarantined pollers (avoids 24ms PACK_DSQ head-of-line stalls) */
             slice_ns = 6000000ULL;
         } else if (pid_pol == WATTDOG_PID_POLICY_EXEMPT) {
             pack_bias = -1024;
             cluster_cap = ctrl->nr_cpus;
+            urgency = 1024;
             if (perf_target < pmax)
                 perf_target = pmax;
+        } else if (urgency >= 512) {
+            /* High neural urgency (foreground UI/audio/IPC): crisp perf floor! */
+            u32 urg_floor = (pmin + pmax) >> 1;
+            if (perf_target < urg_floor)
+                perf_target = urg_floor;
         }
     }
 
@@ -681,6 +727,7 @@ __noinline int wattdog_eval_policy(struct feat_args *a, struct nn_io *io, u32 tg
         perf_target = SCX_CPUPERF_ONE;
         pack_bias = -1024;
         cluster_cap = ctrl->nr_cpus;
+        urgency = 1024;
         slice_ns = ctrl->slice_min_ns > 0 ? ctrl->slice_min_ns : 1500000ULL;
         if (st)
             st->lat_guard_trips++;
@@ -694,6 +741,7 @@ __noinline int wattdog_eval_policy(struct feat_args *a, struct nn_io *io, u32 tg
     po->slice_ns = slice_ns;
     po->cluster_cap = cluster_cap;
     po->quarantined = quarantined;
+    po->urgency = urgency;
     return 0;
 }
 
@@ -948,6 +996,7 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
 
     u32 perf_target = SCX_CPUPERF_ONE;
     s32 pack_bias = 0;
+    s32 urgency = 0;
     u64 slice_ns = SCX_SLICE_DFL;
     u32 cluster_cap = ctrl ? ctrl->nr_cpus : 16;
     bool packed_decision = false;
@@ -966,7 +1015,7 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
         /* 30ns Memoized Neural Decision Cache:
          * When a steady task wakes again within 2ms under identical queue depth,
          * unchanged system activity (±1 CPU), and calm latency, reuse its cached
-         * NN outputs directly instead of re-evaluating 488 MACs! */
+         * NN outputs directly instead of re-evaluating 640 MACs! */
         bool cache_hit = false;
         if (tctx && lat_calm && tctx->last_nn_ns > 0 && now > tctx->last_nn_ns &&
             (now - tctx->last_nn_ns) < 2000000ULL &&
@@ -974,6 +1023,7 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             (cur_act + 1 >= tctx->cached_active && tctx->cached_active + 1 >= cur_act)) {
             perf_target = tctx->cached_perf;
             pack_bias = tctx->cached_pack_bias;
+            urgency = tctx->cached_urgency;
             slice_ns = tctx->last_slice_ns > 0 ? tctx->last_slice_ns : SCX_SLICE_DFL;
             cluster_cap = tctx->cached_cluster_cap > 0 ? tctx->cached_cluster_cap : ctrl->nr_cpus;
             quarantined_decision = tctx->cached_quar != 0;
@@ -1001,20 +1051,28 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
                 sc->fa.tgid = p->tgid;
                 sc->fa.in_tick = 0;
                 sc->fa.has_tctx = tctx ? 1 : 0;
+                sc->fa.cpu_bound_ewma = tctx ? tctx->cpu_bound_ewma : 0;
+                sc->fa.nn_recur_state = (tctx && tctx->last_nn_ns > 0) ? tctx->nn_recur_state : 512;
                 if (wattdog_build_features(&sc->fa, &sc->io) == 0 &&
                     wattdog_nn_infer(ctrl->active_slot & 1, &sc->io) == 0 &&
                     wattdog_eval_policy(&sc->fa, &sc->io, p->tgid, &sc->po) == 0) {
                     perf_target = sc->po.perf_target;
                     pack_bias = sc->po.pack_bias;
+                    urgency = sc->po.urgency;
                     slice_ns = sc->po.slice_ns;
                     cluster_cap = sc->po.cluster_cap;
                     quarantined_decision = sc->po.quarantined != 0;
                     tgid_par_feat = (u32)sc->io.feat[12];
                     periodic_feat = (u32)sc->io.feat[14];
                     if (tctx) {
+                        s32 rec_target = clamp_s32(512 + (urgency >> 2) - (pack_bias >> 2), 0, 1024);
+                        tctx->nn_recur_state = tctx->last_nn_ns == 0
+                            ? rec_target
+                            : ((tctx->nn_recur_state * 3 + rec_target) >> 2);
                         tctx->last_nn_ns = now;
                         tctx->cached_perf = perf_target;
                         tctx->cached_pack_bias = pack_bias;
+                        tctx->cached_urgency = urgency;
                         tctx->cached_cluster_cap = cluster_cap;
                         tctx->cached_quar = quarantined_decision ? 1 : 0;
                         tctx->cached_qlen = qlen;
@@ -1168,6 +1226,7 @@ cpu_picked:
         tctx->last_packed = packed_decision ? 1 : 0;
         tctx->last_quarantined = quarantined_decision ? 1 : 0;
         tctx->last_slice_ns = slice_ns;
+        tctx->last_urgency = urgency;
     }
 
     if (st) {
@@ -1245,8 +1304,22 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
         (tctx->ewma_run_ns > 0 && tctx->ewma_run_ns < 450000ULL &&
          tctx->ewma_sleep_ns >= 2500000ULL)
     );
-    if (is_interactive && vtime > (slice_ns >> 2))
+
+    /* Learned Neural Virtual Deadline (LAVD-style, driven continuously by NN out[4]: urgency!):
+     * - Positive urgency advances vdeadline up to -0.5 * slice_ns (instant foreground priority).
+     * - Negative urgency defers vdeadline up to +0.5 * slice_ns (graceful background coalescing). */
+    if (tctx && !tctx->last_quarantined) {
+        s32 urg = clamp_s32(tctx->last_urgency, -1024, 1024);
+        if (urg > 0) {
+            u64 credit = (slice_ns * (u64)urg) >> 11;
+            vtime = vtime > credit ? (vtime - credit) : 0;
+        } else if (urg < 0) {
+            u64 defer = (slice_ns * (u64)(-urg)) >> 11;
+            vtime += defer;
+        }
+    } else if (is_interactive && vtime > (slice_ns >> 2)) {
         vtime -= (slice_ns >> 2);
+    }
 
     /* Route packed/quarantined tasks strictly into PACK_DSQ so sleeping upper C3/P-cores
      * NEVER steal them; never trap sustained multi-ms compute in PACK_DSQ unless quarantined. */
@@ -1271,8 +1344,9 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
     u64 target_dsq = force_pack_dsq ? PACK_DSQ : local_spread_dsq;
     scx_bpf_dsq_insert_vtime(p, target_dsq, slice_ns, vtime, enq_flags);
 
-    /* Targeted preempt kick when an urgent interactive task waits behind heavy compute */
-    if (ctrl && ctrl->nn_enabled && (is_interactive || p->scx.weight > 150)) {
+    /* Targeted preempt kick when an urgent interactive or high-neural-urgency task waits behind heavy compute */
+    bool high_neural_urg = tctx && !tctx->last_quarantined && tctx->last_urgency >= 384;
+    if (ctrl && ctrl->nn_enabled && (is_interactive || high_neural_urg || p->scx.weight > 150)) {
         s32 qlen = scx_bpf_dsq_nr_queued(local_spread_dsq);
         struct cpu_rt_state *cst = get_cpu_state(task_cpu);
         if (qlen >= 1 && qlen <= 4 && cst && cst->is_busy && cst->cur_task_duty > 768) {
@@ -1441,6 +1515,9 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
             tctx->last_stop_ns = now;
         }
         tctx->last_cpu = cpu;
+        /* Track slice-exhaustion vs voluntary-yield ratio for f[18]: cpu_bound */
+        u32 inst_bound = runnable ? 1024 : 0;
+        tctx->cpu_bound_ewma = (tctx->cpu_bound_ewma * 3 + inst_bound) >> 2;
         if (tctx->tgid_counted) {
             u32 tgid_k = p->tgid;
             s32 *tcnt = bpf_map_lookup_elem(&tgid_active_map, &tgid_k);
@@ -1554,6 +1631,8 @@ void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
     sc->fa.tgid = p->tgid;
     sc->fa.in_tick = 1;
     sc->fa.has_tctx = tctx ? 1 : 0;
+    sc->fa.cpu_bound_ewma = tctx ? tctx->cpu_bound_ewma : 512;
+    sc->fa.nn_recur_state = (tctx && tctx->last_nn_ns > 0) ? tctx->nn_recur_state : 512;
 
     if (wattdog_build_features(&sc->fa, &sc->io) != 0 ||
         wattdog_nn_infer(ctrl->active_slot & 1, &sc->io) != 0 ||
@@ -1566,6 +1645,9 @@ void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
          * migrate from PACK_DSQ -> SPREAD_DSQ across all physical cores! */
         tctx->last_packed = sc->po.pack_bias > 0 ? 1 : 0;
         tctx->last_quarantined = sc->po.quarantined ? 1 : 0;
+        tctx->last_urgency = sc->po.urgency;
+        s32 rec_target = clamp_s32(512 + (sc->po.urgency >> 2) - (sc->po.pack_bias >> 2), 0, 1024);
+        tctx->nn_recur_state = (tctx->nn_recur_state * 3 + rec_target) >> 2;
     }
 
     if (cur_cst) {

@@ -1,6 +1,7 @@
-//! Fixed-point Q10 Residual MLP (`18 -> 20 branchless ReLU -> 4 + W_skip 18->4`, 536 parameters)
+//! Fixed-point Q10 Recurrent Gated-ReLU (SwiGLU-Q10) Residual Neural Network:
+//!   `20 -> 12 Bilinear Gated Pairs (24 Value/Gate units) -> 5 + W_skip(20->5)` (669 parameters)
 //! matching `src/bpf/wattdog.bpf.c`, 3-regime workload-normalized power modeling,
-//! and Two-Stage Fast-Converging EDP-Aware Antithetic Separable CMA-ES.
+//! and Paired-Antithetic Two-Stage EDP-Aware Separable CMA-ES.
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
@@ -8,16 +9,17 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-pub const NN_IN: usize = 18;
-pub const NN_HIDDEN: usize = 20;
-pub const NN_OUT: usize = 4;
+pub const NN_IN: usize = 20;
+pub const NN_PAIRS: usize = 12;
+pub const NN_HIDDEN: usize = 24; // 12 Value units [0..12] + 12 Gate units [12..24]
+pub const NN_OUT: usize = 5;
 pub const NN_SCALE: f32 = 1024.0;
 pub const NN_SHIFT: i32 = 10;
 pub const NN_PARAM_COUNT: usize =
-    NN_HIDDEN * NN_IN + NN_HIDDEN + NN_OUT * NN_HIDDEN + NN_OUT + NN_OUT * NN_IN; // 536
-const OUTPUT_HEAD_OFFSET: usize = NN_HIDDEN * NN_IN + NN_HIDDEN; // 380
+    NN_HIDDEN * NN_IN + NN_HIDDEN + NN_OUT * NN_PAIRS + NN_OUT + NN_OUT * NN_IN; // 669
+const OUTPUT_HEAD_OFFSET: usize = NN_HIDDEN * NN_IN + NN_HIDDEN; // 504
 
-pub const PROFILE_VERSION: u32 = 6;
+pub const PROFILE_VERSION: u32 = 7;
 
 pub const FEATURE_NAMES: [&str; NN_IN] = [
     "cpu_util",
@@ -38,29 +40,23 @@ pub const FEATURE_NAMES: [&str; NN_IN] = [
     "core_cap",
     "util_vel",
     "runq_vel",
+    "cpu_bound",
+    "task_recur",
 ];
 
-pub const HIDDEN_NAMES: [&str; NN_HIDDEN] = [
-    "HighUtil",
-    "RunqPress",
-    "LatSens",
-    "SmtPack",
-    "BgPack",
-    "Compute",
-    "KeepC3",
-    "AllCore",
-    "PwrSave",
-    "HighPrio",
-    "LowPrioBg",
-    "BurstSlice",
+pub const HIDDEN_NAMES: [&str; NN_PAIRS] = [
+    "ComputeBst",
+    "SurgeReact",
+    "UrgentUI",
+    "SmtCoal",
+    "BgQuar",
+    "DeepC3",
+    "EcoGate",
     "IpcLocal",
-    "Sustained",
-    "MicroBurst",
-    "Contention",
-    "ParGroup",
-    "CachePin",
-    "Periodic",
-    "HybridEco",
+    "ParAllCore",
+    "PeriodicUI",
+    "HighPrio",
+    "RecurMem",
 ];
 
 #[allow(dead_code)]
@@ -69,6 +65,7 @@ pub const OUTPUT_NAMES: [&str; NN_OUT] = [
     "pack_bias",
     "slice_delta",
     "cluster_width",
+    "urgency",
 ];
 
 /// Workload regime for multi-slot NN weight specialization (prevents catastrophic forgetting
@@ -214,7 +211,7 @@ impl PowerProfile {
 pub struct NnWeights {
     pub w1: [[f32; NN_IN]; NN_HIDDEN],
     pub b1: [f32; NN_HIDDEN],
-    pub w2: [[f32; NN_HIDDEN]; NN_OUT],
+    pub w2: [[f32; NN_PAIRS]; NN_OUT],
     pub b2: [f32; NN_OUT],
     pub w_skip: [[f32; NN_IN]; NN_OUT],
 }
@@ -241,12 +238,13 @@ fn default_version() -> u32 {
 }
 
 fn default_arch() -> String {
-    format!("{NN_IN}->{NN_HIDDEN}->{NN_OUT}+skip")
+    format!("{NN_IN}->{NN_PAIRS}x2(SwiGLU)->{NN_OUT}+skip")
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct NnInferenceDetail {
-    pub hidden: [i32; NN_HIDDEN],
+    pub hidden: [i32; NN_PAIRS],
+    pub gates: [i32; NN_PAIRS],
     pub out: [i32; NN_OUT],
 }
 
@@ -257,252 +255,240 @@ impl Default for NnWeights {
 }
 
 impl NnWeights {
-    /// Physically grounded 20-neuron energy-aware prior for `18 -> 20 ReLU -> 4 + W_skip`.
-    /// Engineered to hit the silicon V²·f efficiency knee, pack light/IPC/background
-    /// work onto 2-4 CPUs (keeping 6-7 physical cores in deep C3/C6), dynamically
-    /// expand `cluster_width` + long slices for sustained compute, and react proactively
-    /// to utilization/runqueue velocity (`util_vel`, `runq_vel` centered at 512)!
+    /// Physically grounded 12-pair SwiGLU-Q10 Bilinear Gated Residual prior (`20 -> 12x2 -> 5 + W_skip`).
+    /// Each hidden unit `j ∈ 0..12` computes `h[j] = ReLU(v[j]) * clamp01(g[j])`, enabling true
+    /// second-order multiplicative interactions (e.g. `EcoGate` multiplicatively shuts off to exact 0
+    /// on parallel compute/contention; `SurgeReact` escalates quadratically on queue+latency surge!),
+    /// plus learned 5th output `out[4]: urgency` driving Neural Virtual Deadlines (`vdeadline`)!
     pub fn energy_aware_prior() -> Self {
         let mut w1 = [[0.0f32; NN_IN]; NN_HIDDEN];
         let mut b1 = [0.0f32; NN_HIDDEN];
-        let mut w2 = [[0.0f32; NN_HIDDEN]; NN_OUT];
+        let mut w2 = [[0.0f32; NN_PAIRS]; NN_OUT];
         let mut b2 = [0.0f32; NN_OUT];
         let mut w_skip = [[0.0f32; NN_IN]; NN_OUT];
 
-        // 0: HighUtil — High CPU utilization or rapid util ramp-up -> boost perf, widen cluster, spread
-        w1[0][0] = 1.00;
-        w1[0][16] = 0.40; // +util_vel (centered at 0.5)
-        b1[0] = -0.40;    // -0.20 - 0.5*0.40
-        w2[0][0] = 0.65;
-        w2[1][0] = -0.50;
-        w2[2][0] = 0.25;
-        w2[3][0] = 0.55;
+        // Helper: gate index for pair j is `g = j + NN_PAIRS`
+        // 0: ComputeBst — Sustained ALU compute / high util / util ramp-up (boosted by tgid_par)
+        w1[0][0] = 0.85;  // cpu_util
+        w1[0][3] = 0.90;  // task_duty
+        w1[0][18] = 0.70; // cpu_bound (slice exhaustion!)
+        w1[0][16] = 0.40; // util_vel
+        b1[0] = -0.65;
+        w1[12][12] = 0.35; // gate: open at 0.85, boosts to 1.0 on parallel tgid_par
+        b1[12] = 0.85;
+        w2[0][0] = 0.70;
+        w2[1][0] = -0.85;
+        w2[2][0] = 0.85;
+        w2[3][0] = 1.05;
+        w2[4][0] = -0.10;
 
-        // 1: RunqPress — Shared runqueue pressure or surging queue -> strong boost, spread, widen cluster, fair slice
-        w1[1][1] = 1.40;
-        w1[1][17] = 0.60; // +runq_vel (centered at 0.5)
-        b1[1] = -0.35;    // -0.05 - 0.5*0.60
-        w2[0][1] = 0.85;
-        w2[1][1] = -0.95;
-        w2[2][1] = -0.60;
-        w2[3][1] = 0.95;
+        // 1: SurgeReact — Runqueue depth + runqueue surge velocity × (0.7 + recent_lat)
+        w1[1][1] = 1.35;  // runq_depth
+        w1[1][17] = 0.75; // runq_vel (centered at 0.5)
+        b1[1] = -0.45;
+        w1[13][4] = 0.60; // gate: 0.70 baseline -> 1.0 when latency is also rising!
+        b1[13] = 0.70;
+        w2[0][1] = 0.95;
+        w2[1][1] = -1.10;
+        w2[2][1] = -0.65;
+        w2[3][1] = 1.15;
+        w2[4][1] = 0.85;
 
-        // 2: LatSens — Elevated recent latency + sync wake -> boost, spread, crisp short slice
-        w1[2][4] = 1.25;
-        w1[2][7] = 0.55;
-        w1[2][10] = -0.35; // if IPC-local & latency is low, let IpcLocal handle it!
-        b1[2] = -0.15;
-        w2[0][2] = 0.75;
-        w2[1][2] = -0.80;
-        w2[2][2] = -0.75;
-        w2[3][2] = 0.45;
+        // 2: UrgentUI — Latency-sensitive sync / high-prio UI, GATED OFF for ALU hogs & local IPC!
+        w1[2][4] = 1.25;  // recent_lat
+        w1[2][7] = 0.65;  // sync_wake
+        w1[2][9] = 0.45;  // task_prio
+        b1[2] = -0.40;
+        w1[14][18] = -0.85; // gate OFF when pure ALU cpu_bound!
+        w1[14][10] = -0.45; // attenuate when same-core IPC (let IpcLocal pack it!)
+        b1[14] = 1.05;
+        w2[0][2] = 0.85;
+        w2[1][2] = -0.95;
+        w2[2][2] = -0.85;
+        w2[3][2] = 0.60;
+        w2[4][2] = 1.25; // high neural urgency -> advance vdeadline!
 
-        // 3: SmtPack — Light-load SMT packing opportunity (sibling busy, low util/queue/lat)
-        w1[3][6] = 0.95;
-        w1[3][0] = -0.55;
-        w1[3][1] = -0.90;
-        w1[3][4] = -0.60;
-        b1[3] = 0.05;
+        // 3: SmtCoal — Warm SMT sibling + hot cache + periodic packing, GATED OFF under queue/lat/compute!
+        w1[3][6] = 0.90;  // smt_sib
+        w1[3][13] = 0.45; // cache_hot
+        w1[3][14] = 0.35; // periodic
+        b1[3] = -0.15;
+        w1[15][1] = -1.10;  // gate OFF on runq_depth
+        w1[15][4] = -0.85;  // gate OFF on recent_lat
+        w1[15][18] = -0.85; // gate OFF on ALU cpu_bound
+        w1[15][12] = -0.85; // gate OFF on parallel launch
+        b1[15] = 1.00;
         w2[0][3] = -0.25;
-        w2[1][3] = 1.00;
+        w2[1][3] = 1.05;
         w2[2][3] = -0.05;
-        w2[3][3] = -0.65;
+        w2[3][3] = -0.75;
+        w2[4][3] = 0.10;
 
-        // 4: BgPack — Chatty low-duty background task -> pack tight, low perf, tiny cluster
-        w1[4][2] = 0.75;
-        w1[4][3] = -0.60;
-        w1[4][7] = -0.50;
-        b1[4] = 0.05;
-        w2[0][4] = -0.40;
-        w2[1][4] = 0.85;
-        w2[2][4] = 0.20;
-        w2[3][4] = -0.70;
+        // 4: BgQuar — Chatty low-duty / nice+19 background task, GATED OFF on sync/lat/compute!
+        w1[4][2] = 0.70;  // wake_rate
+        w1[4][3] = -0.55; // low task_duty
+        w1[4][9] = -0.95; // low task_prio (nice > 0)
+        b1[4] = 0.50;
+        w1[16][7] = -0.95;  // gate OFF on sync_wake
+        w1[16][4] = -0.80;  // gate OFF on recent_lat
+        w1[16][18] = -0.60; // gate OFF on sustained compute
+        b1[16] = 1.00;
+        w2[0][4] = -0.55;
+        w2[1][4] = 1.05;
+        w2[2][4] = 0.35;
+        w2[3][4] = -0.90;
+        w2[4][4] = -1.05; // negative urgency -> defer vdeadline behind foreground!
 
-        // 5: Compute — Sustained compute duty -> race-to-idle at V/f knee, spread, long slice, expand cluster!
-        w1[5][3] = 1.05;
-        w1[5][0] = 0.50;
-        b1[5] = -0.35;
-        w2[0][5] = 0.65;
-        w2[1][5] = -0.80;
-        w2[2][5] = 0.90;
-        w2[3][5] = 1.05;
+        // 5: DeepC3 — Quiet system (most cores asleep, micro-burst) -> collapse cluster to 2 CPUs,
+        //             GATED OFF instantly by runq_depth OR velocity surge!
+        w1[5][5] = -0.85;  // low active_cpu
+        w1[5][11] = -0.65; // low burst_stab
+        w1[5][18] = -0.55; // not cpu_bound
+        b1[5] = 0.90;
+        w1[17][1] = -1.20;  // gate OFF on runq_depth
+        w1[17][16] = -0.65; // gate OFF on util_vel surge (>0.5)
+        w1[17][17] = -0.75; // gate OFF on runq_vel surge (>0.5)
+        w1[17][12] = -1.00; // gate OFF on parallel launch
+        b1[17] = 1.65;      // 0.95 + 0.5*(0.65+0.75) => 0.95 at steady vel=0.5, 0.25 on full surge!
+        w2[0][5] = -0.45;
+        w2[1][5] = 0.90;
+        w2[2][5] = 0.05;
+        w2[3][5] = -1.10;
+        w2[4][5] = -0.25;
 
-        // 6: KeepC3 — Most cores idle & low/cooling pressure -> keep cluster tiny (2 CPUs!) so upper cores sleep in C3
-        w1[6][5] = -0.85;
-        w1[6][1] = -0.75;
-        w1[6][4] = -0.50;
-        w1[6][11] = -0.45;
-        w1[6][16] = -0.35; // -util_vel (collapse faster when cooling, release earlier on ramp-up)
-        w1[6][17] = -0.45; // -runq_vel
-        b1[6] = 1.15;      // 0.75 + 0.5*(0.35 + 0.45)
-        w2[0][6] = -0.35;
-        w2[1][6] = 0.75;
-        w2[2][6] = 0.05;
-        w2[3][6] = -0.90;
+        // 6: EcoGate — Battery/thermal pressure + E-core capacity, MULTIPLICATIVELY GATED TO ZERO
+        //              the instant sustained compute, parallel launch, or latency contention appears!
+        w1[6][8] = 0.95;  // pwr_press
+        w1[6][15] = -0.75;// low core_cap (E-core / LITTLE)
+        b1[6] = 0.65;     // 0.65 - 0.75*1.0 = -0.10 on P-core; +0.28 on E-core!
+        w1[18][11] = -1.15; // gate OFF on sustained burst_stab
+        w1[18][1] = -0.90;  // gate OFF on runq_depth
+        w1[18][4] = -0.95;  // gate OFF on recent_lat
+        w1[18][12] = -1.05; // gate OFF on parallel tgid_par
+        w1[18][18] = -0.80; // gate OFF on ALU cpu_bound
+        b1[18] = 1.00;
+        w2[0][6] = -0.45;
+        w2[1][6] = 0.85;
+        w2[2][6] = 0.25;
+        w2[3][6] = -0.85;
+        w2[4][6] = -0.25;
 
-        // 7: AllCore — Heavy all-core load -> spread + boost + full cluster + long throughput slice
-        w1[7][5] = 1.00;
-        w1[7][0] = 0.50;
-        b1[7] = -0.55;
-        w2[0][7] = 0.55;
-        w2[1][7] = -0.65;
-        w2[2][7] = 0.60;
-        w2[3][7] = 1.00;
+        // 7: IpcLocal — Same-core/LLC sync IPC with hot cache -> pack onto warm waker core + HIGH URGENCY!
+        w1[7][10] = 1.15; // waker_aff
+        w1[7][7] = 0.55;  // sync_wake
+        w1[7][13] = 0.35; // cache_hot
+        b1[7] = -0.35;
+        w1[19][1] = -0.95;  // gate OFF when queue backs up
+        w1[19][18] = -0.85; // gate OFF for CPU hogs
+        b1[19] = 1.00;
+        w2[0][7] = -0.10;
+        w2[1][7] = 1.10;
+        w2[2][7] = -0.55;
+        w2[3][7] = -0.90;
+        w2[4][7] = 0.95; // crisp IPC virtual deadline!
 
-        // 8: PwrSave — Battery / thermal pressure (gated OFF during sustained compute & contention!)
-        w1[8][8] = 1.05;
-        w1[8][4] = -0.75;
-        w1[8][1] = -0.55;
-        w1[8][11] = -0.95;
-        w1[8][3] = -0.45;
-        b1[8] = -0.10;
-        w2[0][8] = -0.40;
-        w2[1][8] = 0.75;
-        w2[2][8] = 0.20;
-        w2[3][8] = -0.65;
+        // 8: ParAllCore — Multi-thread parallel process launch (tgid_par) + sustained compute -> FULL CLUSTER!
+        w1[8][12] = 1.35; // tgid_par (microsecond 1!)
+        w1[8][11] = 1.05; // burst_stab
+        w1[8][5] = 0.55;  // active_cpu
+        w1[8][18] = 0.55; // cpu_bound
+        b1[8] = -0.35;
+        w1[20][16] = 0.30; // gate: 0.85 at steady, 1.0 on util_vel ramp-up
+        b1[20] = 0.70;
+        w2[0][8] = 0.65;
+        w2[1][8] = -1.25;
+        w2[2][8] = 1.05;
+        w2[3][8] = 1.45;
+        w2[4][8] = -0.10;
 
-        // 9: HighPrio — Nice < 0 / high-weight task -> boost + spread + responsive slice
-        w1[9][9] = 1.25;
-        b1[9] = -0.65;
-        w2[0][9] = 0.65;
-        w2[1][9] = -0.75;
-        w2[2][9] = -0.50;
-        w2[3][9] = 0.50;
+        // 9: PeriodicUI — Clockwork periodic timer (60/144/240Hz UI/audio) -> coalesce on warm anchor + crisp urgency!
+        w1[9][14] = 1.05; // periodic
+        w1[9][13] = 0.35; // cache_hot
+        b1[9] = -0.25;
+        w1[21][11] = -0.95; // gate OFF for sustained compute
+        w1[21][1] = -0.85;  // gate OFF under queue buildup
+        w1[21][12] = -0.90; // gate OFF for parallel jobs
+        w1[21][18] = -0.85; // gate OFF for ALU hogs
+        b1[21] = 1.00;
+        w2[0][9] = -0.20;
+        w2[1][9] = 0.85;
+        w2[2][9] = -0.20;
+        w2[3][9] = -0.75;
+        w2[4][9] = 0.55; // positive urgency keeps periodic UI/audio p99 razor-low!
 
-        // 10: LowPrioBg — Nice > 0 background batch task -> downclock + pack + tiny cluster + long slice
-        w1[10][9] = -1.25;
-        w1[10][4] = -0.45;
-        b1[10] = 0.55;
-        w2[0][10] = -0.55;
-        w2[1][10] = 0.90;
-        w2[2][10] = 0.55;
-        w2[3][10] = -0.80;
+        // 10: HighPrio — Nice < 0 / audio / compositor sprint -> boost, spread, max urgency!
+        w1[10][9] = 1.30; // task_prio (>0.5)
+        w1[10][7] = 0.40; // sync_wake
+        b1[10] = -0.70;
+        w1[22][4] = 0.45; // gate: 0.80 baseline -> 1.0 under any latency
+        b1[22] = 0.80;
+        w2[0][10] = 0.75;
+        w2[1][10] = -0.85;
+        w2[2][10] = -0.60;
+        w2[3][10] = 0.65;
+        w2[4][10] = 1.15;
 
-        // 11: BurstSlice — Short interactive sync wakeup (non-IPC) -> crisp short slice
-        w1[11][7] = 0.90;
-        w1[11][3] = -0.65;
-        w1[11][11] = -0.50;
-        b1[11] = -0.10;
-        w2[0][11] = 0.20;
-        w2[1][11] = -0.30;
-        w2[2][11] = -0.70;
-        w2[3][11] = -0.15;
+        // 11: RecurMem — Per-task recurrent temporal persistence across wakeups (prevents PACK<->SPREAD thrashing!)
+        w1[11][19] = 1.10; // task_recur (>0.5 means task was recently spread/urgent!)
+        w1[11][11] = 0.40; // burst_stab
+        w1[11][18] = 0.40; // cpu_bound
+        b1[11] = -0.60;    // silent when task_recur <= 0.54 and not compute
+        w1[23][8] = -0.25; // slightly softer under heavy battery pressure
+        b1[23] = 1.00;
+        w2[0][11] = 0.35;
+        w2[1][11] = -0.55;
+        w2[2][11] = 0.35;
+        w2[3][11] = 0.65;
+        w2[4][11] = 0.25;
 
-        // 12: IpcLocal — Synchronous IPC on same LLC/core -> pack onto warm waker core, tiny cluster, fast slice!
-        w1[12][10] = 1.15;
-        w1[12][7] = 0.55;
-        w1[12][1] = -0.65;
-        w1[12][4] = -0.50;
-        b1[12] = -0.25;
-        w2[0][12] = -0.15;
-        w2[1][12] = 0.95;
-        w2[2][12] = -0.40;
-        w2[3][12] = -0.80;
-
-        // 13: Sustained — Multi-ms sustained compute burst -> expand cluster wide, spread across physical cores, long coalesced slice!
-        w1[13][11] = 1.35;
-        w1[13][3] = 0.65;
-        b1[13] = -0.30;
-        w2[0][13] = 0.55;
-        w2[1][13] = -1.05;
-        w2[2][13] = 0.95;
-        w2[3][13] = 1.35;
-
-        // 14: MicroBurst — Tiny sub-ms periodic burst with calm queue -> stay packed in 2-4 CPU cluster!
-        w1[14][11] = -0.90;
-        w1[14][1] = -0.70;
-        w1[14][4] = -0.40;
-        b1[14] = 0.65;
-        w2[0][14] = -0.35;
-        w2[1][14] = 0.70;
-        w2[2][14] = -0.15;
-        w2[3][14] = -0.75;
-
-        // 15: Contention — Saturated or rapidly surging queue + rising latency -> emergency cluster expand + boost + spread
-        w1[15][1] = 0.95;
-        w1[15][4] = 0.85;
-        w1[15][17] = 0.65; // +runq_vel (detects surge 1 tick before latency builds!)
-        b1[15] = -0.525;   // -0.20 - 0.5*0.65
-        w2[0][15] = 0.70;
-        w2[1][15] = -0.90;
-        w2[2][15] = -0.55;
-        w2[3][15] = 0.95;
-
-        // 16: ParGroup — Multi-thread parallel process launch (tgid_par) -> instant spread + wide cluster + compute slice!
-        w1[16][12] = 1.35;
-        w1[16][7] = -0.35;
-        b1[16] = -0.15;
-        w2[0][16] = 0.55;
-        w2[1][16] = -1.10;
-        w2[2][16] = 0.70;
-        w2[3][16] = 1.25;
-
-        // 17: CachePin — Hot L1/L2 cache on prev_cpu under calm queue -> keep local & avoid cold migration!
-        w1[17][13] = 1.00;
-        w1[17][1] = -0.75;
-        w1[17][12] = -0.55;
-        b1[17] = -0.10;
-        w2[0][17] = -0.15;
-        w2[1][17] = 0.65;
-        w2[2][17] = -0.10;
-        w2[3][17] = -0.45;
-
-        // 18: Periodic — Clockwork periodic timer (60/144/240Hz UI/audio/poller) -> coalesce onto warm anchor core!
-        w1[18][14] = 1.05;
-        w1[18][11] = -0.70;
-        w1[18][1] = -0.60;
-        b1[18] = -0.15;
-        w2[0][18] = -0.25;
-        w2[1][18] = 0.85;
-        w2[2][18] = -0.15;
-        w2[3][18] = -0.70;
-
-        // 19: HybridEco — Low-capacity E-core / LITTLE core under calm load -> pack tight & keep P-cores asleep!
-        w1[19][15] = -1.10;
-        w1[19][1] = -0.60;
-        w1[19][12] = -0.60;
-        b1[19] = 0.90;
-        w2[0][19] = -0.40;
-        w2[1][19] = 0.85;
-        w2[2][19] = 0.25;
-        w2[3][19] = -0.80;
-
-        // Direct linear residual skip highway (W_skip: 18 -> 4) for crisp physical baseline laws
+        // Direct linear residual skip highway (W_skip: 20 -> 5) for crisp physical baseline laws
         // out[0]: perf_delta
         w_skip[0][0] = 0.20;  // +cpu_util
         w_skip[0][1] = 0.30;  // +runq_depth
         w_skip[0][4] = 0.25;  // +recent_lat
         w_skip[0][8] = -0.18; // -pwr_press
         w_skip[0][12] = 0.25; // +tgid_par
-        w_skip[0][16] = 0.28; // +util_vel (proactive boost on ramp-up, rapid drop on cool-down)
+        w_skip[0][16] = 0.28; // +util_vel
         w_skip[0][17] = 0.30; // +runq_vel
+        w_skip[0][18] = 0.18; // +cpu_bound
         // out[1]: pack_bias
         w_skip[1][1] = -0.35;  // -runq_depth
         w_skip[1][4] = -0.25;  // -recent_lat
         w_skip[1][11] = -0.30; // -burst_stab
-        w_skip[1][12] = -0.45; // -tgid_par (parallel process -> spread immediately!)
-        w_skip[1][14] = 0.22;  // +periodic (coalesce periodic timers)
+        w_skip[1][12] = -0.45; // -tgid_par
+        w_skip[1][14] = 0.22;  // +periodic
         w_skip[1][16] = -0.24; // -util_vel
         w_skip[1][17] = -0.34; // -runq_vel
+        w_skip[1][18] = -0.28; // -cpu_bound (ALU compute spreads!)
         // out[2]: slice_delta
         w_skip[2][1] = -0.20;  // -runq_depth
         w_skip[2][7] = -0.22;  // -sync_wake
         w_skip[2][11] = 0.35;  // +burst_stab
-        w_skip[2][17] = -0.18; // -runq_vel (crisp slice on queue surge)
+        w_skip[2][17] = -0.18; // -runq_vel
+        w_skip[2][18] = 0.25;  // +cpu_bound (longer compute slices!)
         // out[3]: cluster_width
         w_skip[3][1] = 0.35;   // +runq_depth
         w_skip[3][5] = 0.25;   // +active_cpu
         w_skip[3][8] = -0.18;  // -pwr_press
         w_skip[3][11] = 0.35;  // +burst_stab
-        w_skip[3][12] = 0.50;  // +tgid_par (open full cluster on microsecond 1!)
-        w_skip[3][16] = 0.30;  // +util_vel (proactive cluster expand/collapse!)
+        w_skip[3][12] = 0.50;  // +tgid_par
+        w_skip[3][16] = 0.30;  // +util_vel
         w_skip[3][17] = 0.36;  // +runq_vel
+        w_skip[3][18] = 0.28;  // +cpu_bound
+        // out[4]: urgency (Neural Virtual Deadline!)
+        w_skip[4][4] = 0.45;   // +recent_lat
+        w_skip[4][7] = 0.55;   // +sync_wake
+        w_skip[4][9] = 0.35;   // +task_prio
+        w_skip[4][14] = 0.18;  // +periodic (crisp periodic UI/audio)
+        w_skip[4][17] = 0.24;  // +runq_vel
+        w_skip[4][18] = -0.35; // -cpu_bound (batch ALU yields vdeadline to UI!)
 
-        // Baseline bias toward tight deep-C3 efficiency when system is quiet & steady (vel = 0.5)
+        // Baseline bias compensated for steady-state centered features (vel=0.5, task_prio=0.5)
         b2[0] = -0.47; // -0.18 - 0.5*(0.28 + 0.30)
         b2[1] = 0.44;  //  0.15 + 0.5*(0.24 + 0.34)
         b2[2] = 0.04;  // -0.05 + 0.5*(0.18)
         b2[3] = -0.58; // -0.25 - 0.5*(0.30 + 0.36)
+        b2[4] = -0.30; // neutral/slight background bias until sync/UI/prio/lat fires!
 
         Self {
             w1,
@@ -544,7 +530,7 @@ impl NnWeights {
             *val = v[idx].clamp(-3.5, 3.5);
             idx += 1;
         }
-        let mut w2 = [[0.0f32; NN_HIDDEN]; NN_OUT];
+        let mut w2 = [[0.0f32; NN_PAIRS]; NN_OUT];
         for row in &mut w2 {
             for val in row.iter_mut() {
                 *val = v[idx].clamp(-3.5, 3.5);
@@ -578,7 +564,7 @@ impl NnWeights {
         let mut out = crate::bpf_intf::wattdog_nn_weights {
             w1: [[0; NN_IN]; NN_HIDDEN],
             b1: [0; NN_HIDDEN],
-            w2: [[0; NN_HIDDEN]; NN_OUT],
+            w2: [[0; NN_PAIRS]; NN_OUT],
             b2: [0; NN_OUT],
             w_skip: [[0; NN_IN]; NN_OUT],
         };
@@ -589,7 +575,7 @@ impl NnWeights {
             out.b1[j] = q(self.b1[j]);
         }
         for k in 0..NN_OUT {
-            for j in 0..NN_HIDDEN {
+            for j in 0..NN_PAIRS {
                 out.w2[k][j] = q(self.w2[k][j]);
             }
             out.b2[k] = q(self.b2[k]);
@@ -600,17 +586,24 @@ impl NnWeights {
         out
     }
 
-    /// Bit-exact Rust mirror of `wattdog_nn_infer()` returning hidden activations and 4 outputs.
+    /// Bit-exact Rust mirror of `wattdog_nn_infer()` (SwiGLU-Q10 Bilinear Gated Residual MLP).
     pub fn infer_detailed(&self, feat: [i32; NN_IN]) -> NnInferenceDetail {
         let raw = self.to_fixed_raw();
-        let mut hidden = [0i32; NN_HIDDEN];
-        for j in 0..NN_HIDDEN {
-            let mut acc: i64 = (raw.b1[j] as i64) << NN_SHIFT;
+        let mut hidden = [0i32; NN_PAIRS];
+        let mut gates = [0i32; NN_PAIRS];
+        for j in 0..NN_PAIRS {
+            let mut v_acc: i64 = (raw.b1[j] as i64) << NN_SHIFT;
+            let mut g_acc: i64 = (raw.b1[j + NN_PAIRS] as i64) << NN_SHIFT;
             for i in 0..NN_IN {
-                acc += (raw.w1[j][i] as i64) * (feat[i] as i64);
+                v_acc += (raw.w1[j][i] as i64) * (feat[i] as i64);
+                g_acc += (raw.w1[j + NN_PAIRS][i] as i64) * (feat[i] as i64);
             }
-            let x = (acc >> NN_SHIFT) as i32;
-            hidden[j] = x & !(x >> 31);
+            let vx = (v_acc >> NN_SHIFT) as i32;
+            let v = vx & !(vx >> 31);
+            let gx = (g_acc >> NN_SHIFT) as i32;
+            let g = gx.clamp(0, 1024);
+            gates[j] = g;
+            hidden[j] = (((v as i64) * (g as i64)) >> NN_SHIFT) as i32;
         }
 
         let mut out = [0i32; NN_OUT];
@@ -619,12 +612,12 @@ impl NnWeights {
             for i in 0..NN_IN {
                 acc += (raw.w_skip[k][i] as i64) * (feat[i] as i64);
             }
-            for j in 0..NN_HIDDEN {
+            for j in 0..NN_PAIRS {
                 acc += (raw.w2[k][j] as i64) * (hidden[j] as i64);
             }
             out[k] = ((acc >> NN_SHIFT) as i32).clamp(-2048, 2048);
         }
-        NnInferenceDetail { hidden, out }
+        NnInferenceDetail { hidden, gates, out }
     }
 
     #[allow(dead_code)]
@@ -1018,10 +1011,31 @@ impl OnlineCmaEs {
     }
 
     fn update_distribution(&mut self) {
+        // Paired-Antithetic Noise Cancellation:
+        // Candidates are [0=incumbent, (1=+z1, 2=-z1), (3=+z2, 4=-z2), ...].
+        // Blending 45% pair-relative differential removes inter-pair background desktop
+        // load/thermal drift while preserving exact intra-pair gradients and safety penalties!
+        let mut adj_losses = self.candidate_losses.clone();
+        let gen_ref = self.candidate_losses[0];
+        let pairs = (self.lambda - 1) / 2;
+        if gen_ref.is_finite() {
+            for k in 0..pairs {
+                let p = 1 + 2 * k;
+                let n = p + 1;
+                let lp = self.candidate_losses[p];
+                let ln = self.candidate_losses[n];
+                if lp.is_finite() && ln.is_finite() && lp < 100.0 && ln < 100.0 {
+                    let pair_mean = 0.5 * (lp + ln);
+                    adj_losses[p] = 0.55 * lp + 0.45 * (gen_ref + (lp - pair_mean));
+                    adj_losses[n] = 0.55 * ln + 0.45 * (gen_ref + (ln - pair_mean));
+                }
+            }
+        }
+
         let mut order: Vec<usize> = (0..self.lambda).collect();
         order.sort_by(|&a, &b| {
-            self.candidate_losses[a]
-                .partial_cmp(&self.candidate_losses[b])
+            adj_losses[a]
+                .partial_cmp(&adj_losses[b])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
@@ -1174,63 +1188,63 @@ impl RegimeCmaBank {
 }
 
 /// Canonical synthetic workload scenarios for `wattdog inspect` and unit testing.
-/// Features: [util, runq, wake, duty, lat, active, smt, sync, pwr, prio, waker_aff, burst_stab, tgid_par, cache_hot, periodic, core_cap, util_vel, runq_vel]
+/// Features: [util, runq, wake, duty, lat, active, smt, sync, pwr, prio, waker_aff, burst_stab, tgid_par, cache_hot, periodic, core_cap, util_vel, runq_vel, cpu_bound, task_recur]
 pub fn canonical_scenarios() -> Vec<(&'static str, &'static str, [i32; NN_IN])> {
     vec![
         (
             "idle-daemon",
             "Quiet background daemon, low util, most cores asleep",
-            [64, 0, 256, 64, 16, 64, 0, 0, 256, 512, 0, 0, 0, 256, 768, 1024, 512, 512],
+            [64, 0, 256, 64, 16, 64, 0, 0, 256, 512, 0, 0, 0, 256, 768, 1024, 512, 512, 0, 256],
         ),
         (
             "smt-pack-bg",
             "Chatty background task with SMT sibling already busy",
-            [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512, 0, 0, 0, 768, 896, 1024, 512, 512],
+            [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512, 0, 0, 0, 768, 896, 1024, 512, 512, 0, 256],
         ),
         (
             "hybrid-ecore-bg",
             "Background worker on an efficiency E-core / LITTLE core",
-            [192, 0, 512, 256, 24, 128, 0, 0, 512, 256, 0, 128, 0, 512, 768, 512, 512, 512],
+            [192, 0, 512, 256, 24, 128, 0, 0, 512, 256, 0, 128, 0, 512, 768, 512, 512, 512, 0, 256],
         ),
         (
             "ipc-pingpong",
             "Synchronous IPC/Wayland wake on warm waker core",
-            [192, 0, 640, 96, 16, 128, 1024, 1024, 384, 512, 1024, 0, 0, 1024, 896, 1024, 512, 512],
+            [192, 0, 640, 96, 16, 128, 1024, 1024, 384, 512, 1024, 0, 0, 1024, 896, 1024, 512, 512, 0, 512],
         ),
         (
             "nice19-batch",
             "Low-priority nice +19 indexer on battery",
-            [384, 64, 192, 640, 32, 256, 1024, 0, 768, 32, 0, 512, 0, 512, 0, 1024, 512, 512],
+            [384, 64, 192, 640, 32, 256, 1024, 0, 768, 32, 0, 512, 0, 512, 0, 1024, 512, 512, 512, 256],
         ),
         (
             "interactive-ui",
             "Wayland/audio sync wakeup with elevated latency",
-            [320, 256, 512, 96, 512, 320, 0, 1024, 256, 768, 0, 0, 0, 256, 512, 1024, 512, 512],
+            [320, 256, 512, 96, 512, 320, 0, 1024, 256, 768, 0, 0, 0, 256, 512, 1024, 512, 512, 0, 768],
         ),
         (
             "load-surge",
             "Sudden utilization & runqueue acceleration before latency builds!",
-            [320, 256, 384, 512, 32, 256, 0, 0, 256, 512, 0, 256, 256, 256, 0, 1024, 1024, 1024],
+            [320, 256, 384, 512, 32, 256, 0, 0, 256, 512, 0, 256, 256, 256, 0, 1024, 1024, 1024, 512, 640],
         ),
         (
             "parallel-spawn",
             "Freshly spawned 8-thread compute launch (tgid_par=1024!)",
-            [256, 128, 128, 512, 32, 384, 0, 0, 512, 512, 0, 0, 1024, 0, 0, 1024, 768, 768],
+            [256, 128, 128, 512, 32, 384, 0, 0, 512, 512, 0, 0, 1024, 0, 0, 1024, 768, 768, 768, 512],
         ),
         (
             "sustained-compute",
-            "Heavy sustained multi-ms parallel compute burst",
-            [960, 512, 128, 960, 128, 896, 0, 0, 128, 512, 0, 1024, 1024, 1024, 0, 1024, 512, 512],
+            "Heavy sustained multi-ms ALU parallel compute burst",
+            [960, 512, 128, 960, 128, 896, 0, 0, 128, 512, 0, 1024, 1024, 1024, 0, 1024, 512, 512, 1024, 896],
         ),
         (
             "overloaded-contention",
             "Saturated runqueue + latency-sensitive sync wake",
-            [960, 896, 384, 768, 700, 960, 0, 1024, 192, 640, 0, 768, 512, 256, 0, 1024, 896, 896],
+            [960, 896, 384, 768, 700, 960, 0, 1024, 192, 640, 0, 768, 512, 256, 0, 1024, 896, 896, 256, 896],
         ),
         (
             "battery-thermal",
             "Moderate load on battery at high CPU temperature",
-            [384, 64, 320, 384, 48, 256, 1024, 0, 960, 512, 0, 128, 0, 512, 512, 1024, 512, 512],
+            [384, 64, 320, 384, 48, 256, 1024, 0, 960, 512, 0, 128, 0, 512, 512, 1024, 512, 512, 0, 256],
         ),
     ]
 }
@@ -1243,23 +1257,26 @@ mod tests {
     fn prior_behaves_intelligently_across_regimes() {
         let nn = NnWeights::energy_aware_prior();
 
-        let light_bg = [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512, 0, 0, 0, 768, 896, 1024, 512, 512];
+        let light_bg = [128, 0, 768, 128, 20, 128, 1024, 0, 384, 512, 0, 0, 0, 768, 896, 1024, 512, 512, 0, 256];
         let out_light = nn.infer_fixed(light_bg);
 
-        let ipc_local = [192, 0, 640, 96, 16, 128, 1024, 1024, 384, 512, 1024, 0, 0, 1024, 896, 1024, 512, 512];
+        let ipc_local = [192, 0, 640, 96, 16, 128, 1024, 1024, 384, 512, 1024, 0, 0, 1024, 896, 1024, 512, 512, 0, 512];
         let out_ipc = nn.infer_fixed(ipc_local);
 
-        let heavy_ui = [960, 768, 256, 320, 640, 896, 0, 1024, 128, 768, 0, 256, 0, 256, 0, 1024, 512, 512];
+        let heavy_ui = [960, 768, 256, 320, 640, 896, 0, 1024, 128, 768, 0, 256, 0, 256, 0, 1024, 512, 512, 0, 768];
         let out_ui = nn.infer_fixed(heavy_ui);
 
-        let par_spawn = [256, 128, 128, 512, 32, 384, 0, 0, 512, 512, 0, 0, 1024, 0, 0, 1024, 768, 768];
+        let par_spawn = [256, 128, 128, 512, 32, 384, 0, 0, 512, 512, 0, 0, 1024, 0, 0, 1024, 768, 768, 768, 512];
         let out_par = nn.infer_fixed(par_spawn);
 
-        let compute = [960, 384, 64, 960, 32, 768, 0, 0, 128, 512, 0, 1024, 1024, 1024, 0, 1024, 512, 512];
+        let compute = [960, 384, 64, 960, 32, 768, 0, 0, 128, 512, 0, 1024, 1024, 1024, 0, 1024, 512, 512, 1024, 896];
         let out_comp = nn.infer_fixed(compute);
 
-        let surge = [320, 256, 384, 512, 32, 256, 0, 0, 256, 512, 0, 256, 256, 256, 0, 1024, 1024, 1024];
-        let cool = [320, 256, 384, 512, 32, 256, 0, 0, 256, 512, 0, 256, 256, 256, 0, 1024, 0, 0];
+        let nice_bg = [384, 64, 512, 192, 24, 192, 1024, 0, 768, 32, 0, 0, 0, 512, 0, 1024, 512, 512, 0, 256];
+        let out_nice = nn.infer_fixed(nice_bg);
+
+        let surge = [320, 256, 384, 512, 32, 256, 0, 0, 256, 512, 0, 256, 256, 256, 0, 1024, 1024, 1024, 512, 512];
+        let cool = [320, 256, 384, 512, 32, 256, 0, 0, 256, 512, 0, 256, 256, 256, 0, 1024, 0, 0, 512, 512];
         let out_surge = nn.infer_fixed(surge);
         let out_cool = nn.infer_fixed(cool);
 
@@ -1294,6 +1311,14 @@ mod tests {
             out_comp[3],
             out_par[3],
             out_light[3]
+        );
+        assert!(
+            out_ui[4] > out_comp[4] && out_ipc[4] > out_nice[4],
+            "expected learned neural urgency (vdeadline) higher for UI ({}) & IPC ({}) than compute ({}) & nice+19 bg ({})",
+            out_ui[4],
+            out_ipc[4],
+            out_comp[4],
+            out_nice[4]
         );
         assert!(
             out_surge[0] > out_cool[0] && out_surge[3] > out_cool[3] && out_surge[1] < out_cool[1],

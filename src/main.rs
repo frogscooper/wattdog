@@ -29,7 +29,7 @@ use crate::dvfs::DynamicDvfsController;
 use crate::install::{install_wattdog, uninstall_wattdog};
 use crate::nn::{
     canonical_scenarios, EvalMetrics, NnWeights, PowerProfile, RegimeCmaBank, HIDDEN_NAMES,
-    NN_HIDDEN, NN_IN, NN_OUT, NN_PARAM_COUNT,
+    NN_HIDDEN, NN_IN, NN_OUT, NN_PAIRS, NN_PARAM_COUNT,
 };
 use crate::optimize::{
     apply_safe_tweaks_for_mode, audit_hardware_for_mode, boot_cmdline_tips, default_snapshot_path,
@@ -745,7 +745,7 @@ fn main() -> Result<()> {
             let nr_cpus = TelemetryReader::new().nr_cpus() as u32;
 
             println!(
-                "=== wattdog Q10 residual neural network inspector ({NN_IN} -> {NN_HIDDEN} ReLU -> {NN_OUT} + W_skip, {NN_PARAM_COUNT} params × 3 regimes) ==="
+                "=== wattdog Q10 Recurrent SwiGLU Neural Scheduler ({NN_IN} -> {NN_PAIRS}×2 Gated -> {NN_OUT} + W_skip, {NN_PARAM_COUNT} params × 3 regimes) ==="
             );
             let knee_str = knee
                 .map(|k| format!(", V²·f knee {:.0}%", k * 100.0))
@@ -755,7 +755,7 @@ fn main() -> Result<()> {
                     "Source: {} (gen {generation}, best_loss {loss:.2}{knee_str})",
                     weights_path.display()
                 ),
-                None => println!("Source: built-in energy-aware prior (no saved weights yet)"),
+                None => println!("Source: built-in SwiGLU energy-aware prior (no saved weights yet)"),
             }
             println!(
                 "Profile: {} | Thermal: {} | cpuperf=[{pmin}..{pmax}] | slice=[{:.1}..{:.1}ms] | lat_guard={lg}µs\n",
@@ -765,10 +765,10 @@ fn main() -> Result<()> {
                 smax as f64 / 1000.0
             );
             println!(
-                "{:<22} | {:>9} | {:>14} | {:>7} | {:>8} | {}",
-                "Scenario", "cpuperf", "Routing", "Slice", "Cluster", "Top Active Hidden Units"
+                "{:<22} | {:>9} | {:>14} | {:>7} | {:>8} | {:>7} | {}",
+                "Scenario", "cpuperf", "Routing", "Slice", "Cluster", "Urgency", "Top Active SwiGLU Pairs (h@gate)"
             );
-            println!("{}", "-".repeat(110));
+            println!("{}", "-".repeat(124));
 
             for (name, _desc, feat) in canonical_scenarios() {
                 let det = weights.infer_detailed(feat);
@@ -788,6 +788,7 @@ fn main() -> Result<()> {
                     cl_cpus += 1;
                 }
                 cl_cpus = cl_cpus.clamp(2, nr_cpus.max(2));
+                let urg = det.out[4].clamp(-1024, 1024);
 
                 let mut active: Vec<(usize, i32)> = det
                     .hidden
@@ -800,13 +801,16 @@ fn main() -> Result<()> {
                 let top_str: String = active
                     .iter()
                     .take(3)
-                    .map(|&(idx, v)| format!("{}({:.2})", HIDDEN_NAMES[idx], v as f64 / 1024.0))
+                    .map(|&(idx, v)| {
+                        let g_pct = (det.gates[idx] as f64 / 1024.0 * 100.0).round() as u32;
+                        format!("{}({:.2}@{g_pct}%)", HIDDEN_NAMES[idx], v as f64 / 1024.0)
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
 
                 println!(
-                    "{:<22} | {:>4}/1024 | {:>14} | {:>5.1}ms | {:>2}/{:<2}CPU | {}",
-                    name, perf, routing, slice_ms, cl_cpus, nr_cpus, top_str
+                    "{:<22} | {:>4}/1024 | {:>14} | {:>5.1}ms | {:>2}/{:<2}CPU | {:>+7} | {}",
+                    name, perf, routing, slice_ms, cl_cpus, nr_cpus, urg, top_str
                 );
             }
             Ok(())

@@ -13,9 +13,10 @@ typedef int64_t s64;
 
 #define WATTDOG_MAX_CPUS    128
 #define WATTDOG_MAX_LLCS    16
-#define WATTDOG_NN_IN       18
-#define WATTDOG_NN_HIDDEN   20
-#define WATTDOG_NN_OUT      4
+#define WATTDOG_NN_IN       20
+#define WATTDOG_NN_PAIRS    12
+#define WATTDOG_NN_HIDDEN   24
+#define WATTDOG_NN_OUT      5
 #define WATTDOG_NN_SCALE    1024
 #define WATTDOG_NN_SHIFT    10
 #define WATTDOG_LAT_BUCKETS 16
@@ -28,8 +29,9 @@ typedef int64_t s64;
 #define WATTDOG_PID_POLICY_EXEMPT     2
 
 /*
- * Quantized Q10 fixed-point Residual MLP: 18 -> 20 (branchless ReLU) -> 4 + W_skip(18->4)
- * Total parameters: 18*20 + 20 + 20*4 + 4 + 4*18 = 536 s32 weights.
+ * Quantized Q10 fixed-point Recurrent Gated-ReLU (SwiGLU-Q10) Residual Neural Network:
+ *   20 -> 12 Bilinear Gated Pairs (24 pre-activations: 12 Value x 12 Gate) -> 5 + W_skip(20->5)
+ * Total parameters: 24*20 + 24 + 5*12 + 5 + 5*20 = 669 s32 weights (2.6 KB, fits in L1D).
  * Value 1024 represents 1.0.
  *
  * Inputs (Q10 [0..1024]):
@@ -37,7 +39,7 @@ typedef int64_t s64;
  *   1: runq_pressure   (PACK_DSQ + local-LLC SPREAD_DSQ queue pressure)
  *   2: wake_rate       (per-CPU wakeup frequency EWMA)
  *   3: task_duty       (task burst duty ratio: short burst -> 0, compute -> 1024)
- *   4: recent_lat      (recent non-packed/sync wakeup-to-run latency EWMA, 0..4ms -> 0..1024)
+ *   4: recent_lat      (recent foreground wakeup-to-run latency EWMA, 0..4ms -> 0..1024)
  *   5: active_cpu      (fraction of system CPUs currently active)
  *   6: smt_sib         (1024 if SMT sibling is busy, else 0)
  *   7: sync_wake       (genuine SCX_WAKE_SYNC or high-priority burst hint)
@@ -51,17 +53,20 @@ typedef int64_t s64;
  *  15: core_cap        (normalized hardware core capacity: E-core ~500..700, P-core/homogeneous 1024)
  *  16: util_vel        (utilization acceleration d(util)/dt: 512=steady, >512=ramping up, <512=cooling)
  *  17: runq_vel        (runqueue growth velocity d(qlen)/dt: 512=steady, >512=surging, <512=draining)
+ *  18: cpu_bound       (slice-exhaustion vs voluntary-yield EWMA: 1024=pure ALU compute, 0=yields/sleeps)
+ *  19: task_recur      (per-task recurrent hidden memory state fed back across wakeups: 0..1024)
  *
  * Outputs (Q10):
  *   0: perf_delta      (centered at +512 -> mapped into [perf_min .. perf_max] for scx_bpf_cpuperf_set)
  *   1: pack_bias       (>0 routes to PACK_DSQ / awake cluster; <=0 routes to SPREAD_DSQ / idle core)
  *   2: slice_delta     (centered at +512 -> mapped into [slice_min_ns .. slice_max_ns])
  *   3: cluster_width   (centered at +512 -> dynamic active CPU cluster ceiling [2 .. nr_cpus]!)
+ *   4: urgency         (Neural Virtual Deadline criticality [-1024..+1024]: modulates vdeadline & preempt!)
  */
 struct wattdog_nn_weights {
     s32 w1[WATTDOG_NN_HIDDEN][WATTDOG_NN_IN];
     s32 b1[WATTDOG_NN_HIDDEN];
-    s32 w2[WATTDOG_NN_OUT][WATTDOG_NN_HIDDEN];
+    s32 w2[WATTDOG_NN_OUT][WATTDOG_NN_PAIRS];
     s32 b2[WATTDOG_NN_OUT];
     s32 w_skip[WATTDOG_NN_OUT][WATTDOG_NN_IN];
 };
@@ -135,6 +140,7 @@ struct wattdog_cpu_stats {
     u32 pad_u32;
     s32 last_feat[WATTDOG_NN_IN];
     s32 last_out[WATTDOG_NN_OUT];
+    u32 pad_tail;
 };
 
 /*

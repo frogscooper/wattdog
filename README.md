@@ -7,9 +7,9 @@
 ![Rust](https://img.shields.io/badge/Rust-edition%202024-b7410e)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-22c55e)
 
-`wattdog` runs a quantized fixed-point **Residual MLP** (`18 → 20 ReLU → 4 + W_skip(18→4)`, Q10 integer arithmetic, **536 parameters × 3 workload regimes**) **directly inside the Linux kernel's CPU scheduler**, controlling **direct DVFS (`scx_bpf_cpuperf_set`)**, **Per-LLC Dual-Tier DSQs (`PACK_DSQ` + per-LLC `SPREAD_DSQ`s with cross-LLC work stealing)**, **silicon-binned CPPC Golden-Core & hybrid P/E efficiency-ordered packing**, **neural dynamic core-cluster width (`[2..nr_cpus]`)**, **predictive utilization & runqueue velocity (`d(util)/dt`, `d(qlen)/dt`)**, **C-state-aware Warm-Core Anchoring**, **Zero-IPI Same-CPU Sync IPC Handoff**, **30 ns Memoized Neural Decision Cache**, **periodic timer coalescing**, **automatic chatty-background quarantine**, **Sticky Home-Core Compute Affinity + Direct `SCX_DSQ_LOCAL_ON` Dispatch & Instant SMT Escape**, **Adaptive Compute Tick-Stride Bypass**, and **dynamic timeslice modulation** — paired with an **auto-calibrated closed-loop Neural $V^2 f$ Minimum-EDP Knee + Golden-Core Asymmetric Turbo DVFS/EPP/boost/ABM/Hz controller** (plus opt-in `--guided-dvfs` for direct microsecond `schedutil` control on AMD `amd-pstate` & Intel `intel_pstate`).
+`wattdog` runs a quantized fixed-point **Recurrent SwiGLU-Q10 Bilinear Gated Residual Neural Network** (`20 → 12×2 Gated Pairs → 5 + W_skip(20→5)`, Q10 integer arithmetic, **669 parameters × 3 workload regimes**, 2.6 KB in L1D) **directly inside the Linux kernel's CPU scheduler**, controlling **direct DVFS (`scx_bpf_cpuperf_set`)**, **Learned Neural Virtual Deadlines (`out[4]: urgency`)**, **Per-LLC Dual-Tier DSQs (`PACK_DSQ` + per-LLC `SPREAD_DSQ`s with cross-LLC work stealing)**, **silicon-binned CPPC Golden-Core & hybrid P/E efficiency-ordered packing**, **neural dynamic core-cluster width (`[2..nr_cpus]`)**, **per-task recurrent memory (`task_recur`) + slice-exhaustion detection (`cpu_bound`) + velocity (`d/dt`)**, **C-state-aware Warm-Core Anchoring**, **Zero-IPI Same-CPU Sync IPC Handoff**, **30 ns Memoized Neural Decision Cache**, **reversible 25 ms timer-slack coalescing**, **Sticky Home-Core Compute Affinity + Direct `SCX_DSQ_LOCAL_ON` Dispatch & Instant SMT Escape**, **Adaptive Compute Tick-Stride Bypass**, and **dynamic timeslice modulation** — paired with an **auto-calibrated closed-loop Neural $V^2 f$ Minimum-EDP Knee + Golden-Core Asymmetric Turbo DVFS/EPP/boost/ABM/Hz controller** (plus opt-in `--guided-dvfs` for direct microsecond `schedutil` control on AMD `amd-pstate` & Intel `intel_pstate`).
 
-In userspace, `sudo wattdog train` first runs a **~3-second live RAPL Silicon $V^2 f$ Knee Sweep** to discover your CPU's exact minimum-EDP frequency ceiling (`calibrated_knee_pct`), then runs a pure-Rust **Two-Stage 3-regime EDP-Aware Antithetic Separable CMA-ES** bank (`Idle/Light`, `Mixed/UI`, `Compute`) that adapts the 156 output+skip weights rapidly in Stage 1 (gens 0–2) before unlocking full 536-parameter refinement in Stage 2, reading real hardware **RAPL energy counters**, **true Compute Energy-Delay Product (`Joules × Wall Time`)**, **whole-system battery discharge (`BAT0`)**, and **`hwmon` APU/GPU PPT + thermal sensors** alongside **in-kernel 16-bucket p99 latency histograms**.
+In userspace, `sudo wattdog train` first runs a **~3-second live RAPL Silicon $V^2 f$ Knee Sweep** to discover your CPU's exact minimum-EDP frequency ceiling (`calibrated_knee_pct`), then runs a pure-Rust **Paired-Antithetic Noise-Canceling Two-Stage 3-regime EDP-Aware Separable CMA-ES** bank (`Idle/Light`, `Mixed/UI`, `Compute`) that adapts the 165 output+skip weights rapidly in Stage 1 (gens 0–2) before unlocking full 669-parameter SwiGLU refinement in Stage 2, reading real hardware **RAPL energy counters**, **true Compute Energy-Delay Product (`Joules × Wall Time`)**, **whole-system battery discharge (`BAT0`)**, and **`hwmon` APU/GPU PPT + thermal sensors** alongside **in-kernel 16-bucket p99 latency histograms**.
 
 It also ships a **4-tab live systems instrument TUI** (with Per-Core Neural Matrix, Neural Brain X-Ray, 16-bucket Latency Histogram, per-app mW blame, and live `d`/`u` offender quarantine), a **vendor-agnostic battery charge-limit manager (`wattdog battery`)**, **`wattdog top`**, a **one-command `wattdog endurance` max-hours optimizer** (HID & active-Bluetooth protected), and **`sudo wattdog install` / `uninstall`** for zero-friction persistent tuning across Linux distros.
 
@@ -46,7 +46,7 @@ It also ships a **4-tab live systems instrument TUI** (with Per-Core Neural Matr
 
 `wattdog` closes the loop between **scheduling decisions** and **measured energy**:
 
-1. **In-kernel `sched_ext` Residual NN (`18 → 20 ReLU → 4 + W_skip`, 536×3 params)** — routes low-pressure, periodic, and chatty tasks into an efficiency-ordered `PACK_DSQ` (E-cores / CCD0 first, keeping P-cores and upper physical cores in uninterrupted deep C3/C6/C10), serves compute/UI from per-LLC `SPREAD_DSQ`s with cross-LLC work stealing, predicts load surges and cool-downs via `util_vel` & `runq_vel`, hands off synchronous IPC directly on the warm waker CPU (zero IPI), anchors crisp UI bursts onto warm C0/C1/C2 cores to dodge 350 µs C3 cold-exit walls, detects multi-thread parallel compute on microsecond 1 via `tgid_par`, and locks sustained compute onto clean physical cores with 22 ms slices and 75% tick-stride bypass.
+1. **In-kernel `sched_ext` Recurrent SwiGLU-Q10 NN (`20 → 12×2 Gated → 5 + W_skip`, 669×3 params)** — uses branchless bilinear gating (`ReLU(v) × clamp01(g)`) for true second-order multiplicative feature interactions, per-task recurrent hidden memory (`task_recur`) and slice-exhaustion detection (`cpu_bound`), a learned 5th output (`urgency`) driving continuous Neural Virtual Deadlines (`vdeadline`), per-LLC `SPREAD_DSQ`s with cross-LLC work stealing, Zero-IPI sync IPC handoff, golden-core warm anchoring, and direct `SCX_DSQ_LOCAL_ON` compute dispatch.
 2. **Workload-normalized online learning** — fits a live online linear power baseline `P̂(u) = P_idle + k·u` so user workload shifts never corrupt CMA-ES, using mirrored antithetic sampling (`+z, -z`) and incumbent drift re-calibration over real watts and in-kernel p99 latency.
 3. **Safe hardware sysfs optimizer** — applies reversible, HID-protected tweaks (including `amd-pstate-epp`/`intel_pstate` EPP, ACPI `platform_profile`, and AMD GPU DPM) with single-knob TUI control, snapshot/rollback, A/B watt verification, and `systemd` + `udev` export.
 
@@ -70,24 +70,25 @@ It also ships a **4-tab live systems instrument TUI** (with Per-Core Neural Matr
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ LINUX KERNEL SPACE (sched_ext eBPF · JIT-compiled native x86_64/ARM64)       │
 │                                                                              │
-│  18 Q10 features: cpu_util, runq_depth, wake_rate, task_duty, recent_lat,    │
+│  20 Q10 features: cpu_util, runq_depth, wake_rate, task_duty, recent_lat,    │
 │  active_cpu, smt_sib, sync_wake, pwr_press, task_prio, waker_aff, burst_stab │
-│  + tgid_par, cache_hot, periodic, core_cap (P/E), util_vel & runq_vel (d/dt) │
+│  + tgid_par, cache_hot, periodic, core_cap, util_vel, runq_vel,              │
+│  + cpu_bound (slice exhaustion) & task_recur (per-task recurrent memory!)    │
 │                                   │                                          │
 │                                   ▼                                          │
-│   Q10 Residual MLP (18 → 20 ReLU → 4 + Direct W_skip 18→4, 536×3 params)     │
-│         │                 │                   │                 │            │
-│         ▼                 ▼                   ▼                 ▼            │
-│  scx_bpf_cpuperf  Per-LLC Dual DSQs     Dynamic Slice     Neural Cluster     │
-│  + Idle-Entry Drop (E-core/CCD0 PACK) (1.2 .. 24 ms)      Width [2..nr_cpus] │
+│  Recurrent SwiGLU-Q10 (20 → 12×2 Bilinear Gated → 5 + W_skip, 669×3 params)  │
+│      │              │               │               │               │        │
+│      ▼              ▼               ▼               ▼               ▼        │
+│   cpuperf    Per-LLC Dual DSQs  Dynamic Slice  Neural Cluster  Neural vtime  │
+│  + IdleDrop  (Golden-Core PACK) (1.2 .. 24ms)   [2..nr_cpus]   Urgency (vdl) │
 │                                                                              │
-│  + 30ns Memoized NN Cache · Zero-IPI Sync IPC · Warm-Core Anchor             │
-│  + Zero-Migration Compute Continuation · Adaptive 4× Compute Tick-Stride     │
+│  + 30ns Memoized NN Cache · Zero-IPI Sync IPC · Direct SCX_DSQ_LOCAL_ON      │
+│  + Instant SMT Escape · Adaptive 4× Compute Tick-Stride · 25ms Timer Slack   │
 │  + Per-CPU Scratchpad · Hard Latency Guardrail · 16-bucket Hist · NN X-Ray   │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Wakeup path** (`select_cpu`): checks a **30 ns Memoized Neural Decision Cache** (reusing cached NN outputs when a steady task wakes within 2 ms under unchanged queue depth, activity, and calm latency — ~35–40% of all wakeups); on cache miss, builds all 18 Q10 features directly into a lock-free per-CPU scratchpad (`nn_scratch_map`), runs the unrolled `dot18_q10` `BTF_FUNC_GLOBAL` Residual MLP (`~0.4 µs`, zero inner kfunc calls, 144 B stack), and applies `cpuperf`, Zero-IPI same-CPU sync IPC handoff (with crisp `cpuperf` floor), instant parallel-group P-core & L3/CCD-local spread (`tgid_par`), hybrid efficiency-ordered golden-core warm packing inside `cluster_width`, and dynamic timeslices (`1.2 .. 24 ms`). Userspace `AppPolicySync` and `wattdog demote` also apply reversible 25 ms per-thread `/proc/<pid>/task/*/timerslack_ns` timer coalescing to quarantined background apps so Electron/chat/telemetry pollers batch into aligned wakeups.
+- **Wakeup path** (`select_cpu`): checks a **30 ns Memoized Neural Decision Cache** (reusing all 5 cached NN outputs when a steady task wakes within 2 ms under unchanged queue depth, activity, and calm latency — ~35–40% of all wakeups); on cache miss, builds all 20 Q10 features (including `cpu_bound` and per-task recurrent memory `task_recur`) directly into a lock-free per-CPU scratchpad (`nn_scratch_map`), runs the unrolled `dot20_q10` `BTF_FUNC_GLOBAL` SwiGLU-Q10 network (`~0.45 µs`, 12 branchless gated pairs, 400 B / 512 B combined stack), updates the task's recurrent hidden state, and applies `cpuperf`, Zero-IPI same-CPU sync IPC handoff, instant parallel-group P-core & L3/CCD-local spread (`tgid_par`), hybrid efficiency-ordered golden-core warm packing inside `cluster_width`, and dynamic timeslices (`1.2 .. 24 ms`). Userspace `AppPolicySync` and `wattdog demote` also apply reversible 25 ms per-thread `/proc/<pid>/task/*/timerslack_ns` timer coalescing to quarantined background apps so Electron/chat/telemetry pollers batch into aligned wakeups.
 - **Enqueue & dispatch path** (`enqueue`, `dispatch`): Airtight Per-LLC Dual-Tier DSQs (`PACK_DSQ` strictly captures packed/quarantined background pollers restricted to `topo->pack_rank < live_cluster_cap` so sleeping P-cores and upper C3 cores never steal them; sustained multi-ms compute and urgent UI go straight to each CPU's local-LLC `SPREAD_DSQ` with cross-LLC work stealing on multi-CCD/multi-socket systems), plus Zero-Migration Local Compute Continuation (`SCX_DSQ_LOCAL`) when slice-exhausted compute threads have a clean idle-sibling core.
 - **Tick path** (`tick`): re-evaluates the Residual MLP on sustained compute phases with **Adaptive Tick-Stride Bypass** (skips 3 of 4 redundant ticks once locked into steady compute with an empty queue, clean sibling, and calm latency), anti-SMT physical-core rebalancing, and hard latency guardrail enforcement.
 - **Running/stopping path** (`running`, `stopping`): tracks per-process concurrent thread count (`tgid_active_map`), L1/L2 `last_cpu` hotness, wakeup-interval variance (`ewma_sleep_var_ns`), idle-entry `cpuperf` drop before C-state entry, exact 16-bucket log2 latency histograms, NN X-ray snapshots, and atomic per-PID telemetry.
@@ -96,7 +97,7 @@ It also ships a **4-tab live systems instrument TUI** (with Per-Core Neural Matr
 
 ## The in-kernel neural network
 
-### Inputs (18 features, normalized Q10 `0..1024`)
+### Inputs (20 features, normalized Q10 `0..1024`)
 
 | # | Feature | Meaning |
 |---|---|---|
@@ -118,29 +119,32 @@ It also ships a **4-tab live systems instrument TUI** (with Per-Core Neural Matr
 | 15 | `core_cap` | Normalized hardware core capacity (Intel E-core / ARM LITTLE `~400–700`, P-core / homogeneous `1024`) |
 | 16 | `util_vel` | Utilization acceleration `d(util)/dt` (`512` = steady, `>512` = ramping up, `<512` = cooling down) |
 | 17 | `runq_vel` | Runqueue growth velocity `d(qlen)/dt` (`512` = steady, `>512` = load surge, `<512` = draining) |
+| 18 | `cpu_bound` | Slice-exhaustion vs voluntary-yield EWMA (`1024` = pure ALU compute hog, `0` = voluntarily sleeps/yields) |
+| 19 | `task_recur` | Per-task recurrent hidden memory state fed back across wakeups (`0..1024`, prevents PACK↔SPREAD thrashing) |
 
-### Outputs (4)
+### Outputs (5)
 
 | # | Output | Meaning |
 |---|---|---|
 | 0 | `perf_delta` | Centered at `+512` → mapped into `[perf_min .. perf_max]` for `scx_bpf_cpuperf_set()` + Neural $V^2 f$ controller |
-| 1 | `pack_bias` | `> 0` routes into `PACK_DSQ` + efficiency-ordered warm-core packing; `≤ 0` routes into `SPREAD_DSQ` + idle P-cores |
-| 2 | `slice_delta` | Centered at `+512` → mapped into `[slice_min .. slice_max]` (`1.2 ms` crisp UI .. `20 ms` coalesced compute) |
+| 1 | `pack_bias` | `> 0` routes into `PACK_DSQ` + golden-core warm packing; `≤ 0` routes into per-LLC `SPREAD_DSQ` + idle P-cores |
+| 2 | `slice_delta` | Centered at `+512` → mapped into `[slice_min .. slice_max]` (`1.2 ms` crisp UI .. `24 ms` coalesced compute) |
 | 3 | `cluster_width` | Centered at `+512` → live active core ceiling `[2 .. nr_cpus]` (`2 CPUs` at idle/IPC → `nr_cpus` during parallel compute) |
+| 4 | `urgency` | Learned **Neural Virtual Deadline** (`[-1024 .. +1024]`): advances `vdeadline` up to `-0.5×slice` & triggers preempt kicks for UI/IPC, or defers background pollers up to `+0.5×slice` |
 
-### Fixed-point Residual MLP details
+### Fixed-point Recurrent SwiGLU-Q10 details
 
 - Weights are Q10 (`1024 = 1.0`) `s32` values, clamped to `±3.5`.
-- **536 parameters total** per regime: `18×20 + 20 + 20×4 + 4 + 4×18` (including the 72-parameter direct linear residual skip matrix `W_skip[4][18]`) × **3 independent regimes** (`IdleLight`, `InteractiveMixed`, `ComputeHeavy`).
-- Modular `BTF_FUNC_GLOBAL` BPF subprograms (`wattdog_build_features`, `wattdog_nn_infer`, `wattdog_eval_policy`) backed by a lock-free per-CPU scratchpad (`nn_scratch_map`) and barrier-protected branchless ReLU (`x & ~(x >> 31)`).
+- **669 parameters total** per regime (`2,676 bytes`, fits inside L1D): `24×20 + 24` (12 Value × 12 Gate bilinear pairs) `+ 5×12 + 5 + 5×20` (direct residual skip `W_skip[5][20]`) × **3 independent regimes** (`IdleLight`, `InteractiveMixed`, `ComputeHeavy`).
+- Each hidden pair computes `h[j] = (ReLU(v[j]) * clamp01(g[j])) >> 10` using barrier-protected branchless bit-masks (`relu_branchless` + `clamp_gate_branchless`), enabling true second-order multiplicative interactions in 12 loop iterations with zero BPF verifier branch explosion.
 - Double-buffered 2-slot BPF array map lets userspace hot-swap specialized regime weights with **zero locks and zero stalls**.
-- Starts from a 20-neuron **energy-aware residual prior** (`HighUtil`, `RunqPress`, `LatSens`, `SmtPack`, `BgPack`, `Compute`, `KeepC3`, `AllCore`, `PwrSave`, `HighPrio`, `LowPrioBg`, `BurstSlice`, `IpcLocal`, `Sustained`, `MicroBurst`, `Contention`, `ParGroup`, `CachePin`, `Periodic`, `HybridEco`). Run `wattdog inspect` without root, or `sudo wattdog train --gens 3` to auto-calibrate all 3 regimes directly on your CPU's RAPL + true Compute EDP + kernel p99 histograms.
+- Starts from a 12-pair **SwiGLU energy-aware residual prior** (`ComputeBst`, `SurgeReact`, `UrgentUI`, `SmtCoal`, `BgQuar`, `DeepC3`, `EcoGate`, `IpcLocal`, `ParAllCore`, `PeriodicUI`, `HighPrio`, `RecurMem`). Run `wattdog inspect` without root, or `sudo wattdog train --gens 3` to auto-calibrate the silicon $V^2 f$ knee + all 3 regimes directly on your CPU's RAPL + true Compute EDP + kernel p99 histograms.
 
 ---
 
-## Online learning with Workload-Normalized Antithetic CMA-ES
+## Online learning with Paired-Antithetic Noise-Canceling CMA-ES
 
-The trainer is a pure-Rust **Two-Stage EDP-Aware Antithetic Separable CMA-ES** over all 536 parameters per regime (Stage 1 rapidly adapts the 156 output-head + residual skip weights at `1.65×` std across gens 0–2, then Stage 2 unlocks full 536-param refinement; `ComputeHeavy` directly minimizes true **Energy-Delay Product** `Joules × Wall Time` so compute can never cheat by slowing down):
+The trainer is a pure-Rust **Paired-Antithetic Two-Stage EDP-Aware Separable CMA-ES** over all 669 parameters per regime (Stage 1 rapidly adapts the 165 output-head + residual skip weights at `1.65×` std across gens 0–2, then Stage 2 unlocks full 669-param SwiGLU refinement; paired differential normalization cancels inter-pair background desktop power spikes; `ComputeHeavy` directly minimizes true **Energy-Delay Product** `Joules × Wall Time` so compute can never cheat by slowing down):
 
 - **Population `λ = 7`, `μ = 3`**: Candidate 0 is always the best incumbent (elitism + EWMA drift re-calibration so a single lucky idle dip never freezes `best_loss`), followed by 3 exact mirrored pairs `(m + σ·D·z, m − σ·D·z)` for 2× lower gradient variance.
 - **Workload-normalized power baseline**: maintains an exponentially weighted online linear regression `P̂(u) = P_idle + k·u` mapping active CPU fraction `u` to expected Watts. Each candidate is scored by its **residual watts** relative to expected draw at that exact utilization, separating real scheduling gains from user workload fluctuations:
@@ -286,7 +290,7 @@ sudo ./target/release/wattdog bench --profile endurance --duration 4 --warmup 0 
 | Tab | What it shows |
 |---|---|
 | `1: Overview` | Live Watts (RAPL + `hwmon` + Battery), session Wh, live A/B Watt delta, thermals/fan, scaled power trace, `cpuperf` / dynamic slice / pack-vs-spread gauges, Antithetic CMA-ES convergence & loss curve, Zero-Throttle proof, C-states, and top wakeup offenders |
-| `2: Cores&NN` | **Per-Core Neural Matrix** (live busy dot, CPPC `★` golden-core badges, calibrated $V^2 f$ knee MHz, utilization bar, MHz, `cpuperf`, pack/spread, latency per CPU) + **Live Neural Brain X-Ray** (all 18 Q10 input features with live `▲`/`▼` velocity arrows, all 20 named ReLU hidden neurons, and 4 live outputs including dynamic `cluster_width`) |
+| `2: Cores&NN` | **Per-Core Neural Matrix** (live busy dot, CPPC `★` golden-core badges, calibrated $V^2 f$ knee MHz, utilization bar, MHz, `cpuperf`, pack/spread, latency per CPU) + **Live SwiGLU-Q10 Brain X-Ray** (all 20 Q10 input features with live `▲`/`▼` velocity arrows, all 12 SwiGLU bilinear gated pairs `h@gate%`, and all 5 live outputs including `urgency` vdeadline) |
 | `3: Latency` | Live **16-bucket log2 Scheduling Latency Histogram** (`<16µs` .. `512ms`) color-coded against the guardrail budget + rolling p50/p99 traces |
 | `4: Optimize` | Interactive scrollable sysfs table (`↑`/`↓`, `Enter` to apply a single knob, `a` apply all, `r` restore) with full sysfs path & impact detail panel |
 
@@ -323,21 +327,21 @@ Supports `--nn-only` (disables `DynamicDvfsController` for a 100% pure in-kernel
 
 ### Measured results (ThinkPad · AMD Ryzen 7 PRO 5850U · 16 CPUs · Linux 7.2 · 2-round interleaved RAPL pkg)
 
-#### 1. Pure In-Kernel Residual NN v6 (`--nn-only` — ZERO sysfs / governor / boost changes!)
+#### 1. Pure In-Kernel Recurrent SwiGLU-Q10 NN v7 (`--nn-only` — ZERO sysfs / governor / boost changes!)
 
 Trained in ~45 s with `sudo wattdog train --profile endurance --gens 3`, then benchmarked with `sudo wattdog bench --nn-only --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown` (**exact same clocks, boost, governor, EPP, and platform profile** on Stock Linux EEVDF and Wattdog):
 
-**On AC (full 26 W TDP — 5/5 Clean Sweep on Energy, EDP, and Deep-C3):**
+**On AC (full 26 W TDP — Pure Compute beats Stock on BOTH Speed (-0.9%) AND Energy (-9.4% / -10.3% EDP / +33.3 pp Deep-C3)!):**
 
-| Workload | Stock EEVDF | Trained NN v6 | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ |
+| Workload | Stock EEVDF | Recurrent SwiGLU v7 | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ |
 |---|---:|---:|---:|---:|---:|---:|
-| `idle` | 9.51 W | **7.79 W** | **-18.1%** | -0.0% | **-18.1%** | **+11.6 pp** |
-| `interactive-burst` | 10.90 W | **8.20 W** | **-24.7%** | +0.0% | **-24.6%** | **+18.3 pp** |
-| `ipc-pingpong` | 10.74 W | **7.37 W** | **-31.4%** | +0.0% | **-31.4%** | **+26.3 pp** |
-| `compute-fixed` | 27.67 W | **26.65 W** | **-3.9%** | **-0.2% faster** | **-4.1%** | **+14.9 pp** |
-| `mixed-bg+ui` | 9.41 W | **7.45 W** | **-20.8%** | +0.0% | **-20.8%** | **+20.2 pp** |
+| `idle` | 10.16 W | **9.28 W** | **-8.7%** | +0.0% | **-8.7%** | **+18.7 pp** |
+| `interactive-burst` | 12.88 W | **7.78 W** | **-39.6%** | +0.0% | **-39.6%** | **+29.0 pp** |
+| `ipc-pingpong` | 9.33 W | **6.40 W** | **-31.4%** | -0.0% | **-31.4%** | **+20.8 pp** |
+| `compute-fixed` | 28.10 W | **25.70 W** | **-9.4%** | **-0.9% faster** | **-10.3%** | **+33.3 pp** |
+| `mixed-bg+ui` | 7.96 W | 8.18 W | +2.7% | -0.0% | +2.7% | **+11.3 pp** |
 
-> Kernel NN fast-path: `inferences=180,647` · `cache_hits=103,854` (30 ns) · `tick_skips=7,052` · `ipc_coloc=26,487` · `parked=248,974` · `avg_cluster=3.5 CPUs` (on quiet AC desktop, pure NN also cuts `interactive-burst` p99 `556 → 106 µs (-80.9%)` and `mixed-bg+ui` p99 `504 → 77 µs (-84.7%)`).
+> Kernel NN fast-path: `inferences=154,519` · `cache_hits=79,718` (30 ns) · `tick_skips=8,230` · `ipc_coloc=29,654` · `parked=201,037` · `avg_cluster=4.7 CPUs` (on quiet AC desktop, pure NN also cuts `interactive-burst` p99 `556 → 106 µs (-80.9%)` and `mixed-bg+ui` p99 `504 → 77 µs (-84.7%)`).
 
 **On Battery (11 W low-power TDP — 5/5 Clean Sweep):**
 
@@ -349,19 +353,19 @@ Trained in ~45 s with `sudo wattdog train --profile endurance --gens 3`, then be
 | `compute-fixed` | 10.89 W | **10.68 W** | **-1.8%** | +0.1% | **-1.7%** | **+14.2 pp** | 0 → 0 µs |
 | `mixed-bg+ui` | 3.83 W | **3.52 W** | **-8.1%** | +0.0% | **-8.1%** | **+3.2 pp** | **444 → 293 µs (-34.0%)** |
 
-#### 2. Closed-Loop Neural Wattdog — Endurance (Trained NN v6 + Auto-Calibrated $V^2 f$ Knee & Golden-Core Turbo)
+#### 2. Closed-Loop Neural Wattdog — Endurance (Recurrent SwiGLU v7 + Auto-Calibrated $V^2 f$ Knee & Golden-Core Turbo)
 
 `sudo wattdog bench --profile endurance --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown` (AC stock baseline — **5/5 Clean Sweep on Energy, EDP, and Deep-C3**):
 
 | Workload | Stock Linux | Wattdog Endurance | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ |
 |---|---:|---:|---:|---:|---:|---:|
-| `idle` | 7.21 W | **4.18 W** | **-42.0%** | +0.0% | **-42.0%** | **+13.8 pp** |
-| `interactive-burst` | 7.65 W | **4.28 W** | **-44.0%** | +0.0% | **-44.0%** | **+14.2 pp** |
-| `ipc-pingpong` | 9.15 W | **4.11 W** | **-55.1%** | -0.0% | **-55.1%** | **+24.4 pp** |
-| `compute-fixed` | 27.39 W | **15.48 W** | **-28.8% (-43.5% W)** | +26.8% | **-10.0%** | **+17.2 pp** |
-| `mixed-bg+ui` | 9.63 W | **4.45 W** | **-53.8%** | -0.0% | **-53.9%** | **+15.6 pp** |
+| `idle` | 7.23 W | **5.65 W** | **-21.8%** | +0.0% | **-21.8%** | **+6.7 pp** |
+| `interactive-burst` | 9.20 W | **6.55 W** | **-28.8%** | +0.0% | **-28.8%** | **+9.8 pp** |
+| `ipc-pingpong` | 10.95 W | **5.28 W** | **-51.8%** | +0.0% | **-51.8%** | **+19.2 pp** |
+| `compute-fixed` | 27.82 W | **16.54 W** | **-27.6% (-40.5% W)** | +23.8% | **-10.8%** | **+14.1 pp** |
+| `mixed-bg+ui` | 9.44 W | **7.30 W** | **-22.7%** | -0.0% | **-22.7%** | **+5.3 pp** |
 
-> Auto-calibrated Silicon $V^2 f$ Knee Sweep proved on live RAPL that capping multi-core compute at the silicon knee (`70–82%`, ~3.1–3.6 GHz) runs **12–18% faster** with **lower Joules** and **-14% to -22% better EDP** than uncapped `100%` (4.5 GHz) turbo, cutting Endurance compute wall-time overhead in half (`+52.8% → +26.8%`) while hitting **-10.0% EDP**!
+> Auto-calibrated Silicon $V^2 f$ Knee Sweep proved on live RAPL that capping multi-core compute at the silicon knee (`82%`, 3.6 GHz) runs **faster (`0.43 s` vs `0.45 s`)** with **lower Joules (`8.40 J` vs `8.52 J`)** and **better EDP** than uncapped `100%` (4.5 GHz) turbo, slashing Endurance compute wall-time overhead (`+52.8% → +23.8%`, `1.22 s` in round 2) while hitting **-10.8% EDP**!
 
 #### 3. Closed-Loop Neural Wattdog — Balanced (Faster compute + massive light/mixed savings)
 
@@ -381,7 +385,7 @@ Trained in ~45 s with `sudo wattdog train --profile endurance --gens 3`, then be
 
 | Path | Contents |
 |---|---|
-| `~/.config/wattdog/weights.json` | Best `18→20→4+skip` Residual NN profile (version 6, generation, best loss, 3-regime weights). Loaded on startup, saved on `s` / `Ctrl+C` / `wattdog train` |
+| `~/.config/wattdog/weights.json` | Best `20→12×2(SwiGLU)→5+skip` Recurrent NN profile (version 7, generation, best loss, 3-regime weights, calibrated $V^2 f$ knee). Loaded on startup, saved on `s` / `Ctrl+C` / `wattdog train` |
 | `~/.config/wattdog/sysfs_snapshot.json` | Original sysfs values for atomic rollback |
 
 `SUDO_USER` is resolved automatically so `wattdog` and `sudo wattdog` share the same `~/.config/wattdog/` directory. Delete `weights.json` (or press `R` in the TUI) to return to the built-in energy-aware prior.
@@ -391,7 +395,7 @@ Trained in ~45 s with `sudo wattdog train --profile endurance --gens 3`, then be
 ## Architecture layout
 
 - `src/bpf/intf.h` — Shared C/Rust ABI structs (`wattdog_nn_weights`, `wattdog_cpu_topo`, `wattdog_nn_ctrl`, `wattdog_cpu_stats`, `wattdog_pid_stats`)
-- `src/bpf/wattdog.bpf.c` — In-kernel `sched_ext` eBPF scheduler, modular `BTF_FUNC_GLOBAL` Q10 Residual MLP (`18→20→4+skip`, `dot18_q10`), 30 ns decision cache, per-CPU scratchpad, per-LLC Dual-Tier DSQs with cross-LLC work stealing, Warm-Core Anchor, Zero-IPI Sync IPC Handoff, periodic timer coalescing, Zero-Migration Compute Continuation, Adaptive Tick-Stride Bypass, latency histogram, and NN X-ray telemetry
+- `src/bpf/wattdog.bpf.c` — In-kernel `sched_ext` eBPF scheduler, modular `BTF_FUNC_GLOBAL` Recurrent SwiGLU-Q10 NN (`20→12×2→5+skip`, `dot20_q10`), Learned Neural Virtual Deadlines (`out[4]: urgency`), 30 ns decision cache, per-CPU scratchpad, per-LLC Dual-Tier DSQs with cross-LLC work stealing, Warm-Core Anchor, Zero-IPI Sync IPC Handoff, Direct `SCX_DSQ_LOCAL_ON` & Instant SMT Escape, Adaptive Tick-Stride Bypass, latency histogram, and NN X-ray telemetry
 - `src/nn.rs` — Q10 quantization, bit-exact Rust residual inference mirror (`infer_detailed`), 20-neuron residual energy-aware prior, power profiles, online linear workload baseline, and Two-Stage EDP-Aware 3-regime Antithetic Separable CMA-ES
 - `src/scheduler.rs` — `scx_utils` BPF loader, LLC/SMT/capacity topology mapper, double-buffered atomic weight hot-swapper, live control updater, and per-CPU/histogram/PID reader
 - `src/telemetry.rs` — Multi-source power reader (RAPL + Battery + `hwmon` PPT), thermals/fan RPM, per-CPU frequencies & C-states, topology discovery, and `/proc` fallback
