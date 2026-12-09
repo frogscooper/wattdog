@@ -219,7 +219,14 @@ impl<'obj> WattdogScheduler<'obj> {
         order.sort_by_key(|&idx| {
             let e = limited[idx];
             let norm_llc = *llc_remap.get(&e.llc_id).unwrap_or(&0);
-            (e.capacity, norm_llc, e.core_id, e.cpu)
+            // Put best silicon-binned golden core at rank 0 on homogeneous/E-cores (warm anchor),
+            // and best P-core at the very end on hybrid CPUs so reverse P-core scan hits it first!
+            let pref_key = if has_hybrid_cores != 0 && e.capacity >= 896 {
+                e.prefcore_rank as i64
+            } else {
+                -(e.prefcore_rank as i64)
+            };
+            (e.capacity, norm_llc, pref_key, e.core_id, e.cpu)
         });
         let mut pack_ranks = vec![0u32; limited.len()];
         for (rank, &idx) in order.iter().enumerate() {

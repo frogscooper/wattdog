@@ -873,6 +873,15 @@ static __always_inline s32 pick_spread_cpu(
         return idle_core;
     }
 
+    /* Sticky L1/L2 home-core fallback: when all physical cores are busy, keep sustained
+     * compute threads glued to their hot prev_cpu if it's idle instead of bouncing! */
+    if (!skip_prev_fastpath && prev_is_perf &&
+        bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
+        scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
+        *is_idle = true;
+        return prev_cpu;
+    }
+
     return scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, is_idle);
 }
 
@@ -1176,19 +1185,27 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
     s32 task_cpu = scx_bpf_task_cpu(p);
     u64 local_spread_dsq = spread_dsq_for_cpu(task_cpu);
 
-    /* Zero-Migration Local Compute Continuation:
-     * When a non-packed, non-quarantined compute thread simply exhausted its slice on
-     * its own clean physical core (`!(enq_flags & SCX_ENQ_WAKEUP)`) and no other tasks
-     * are waiting in its LLC's SPREAD_DSQ, keep it on SCX_DSQ_LOCAL (zero migration,
-     * zero global lock, zero cold C3 core wakes, 100% L1/L2 cache hit!). */
+    /* Zero-Migration Local Compute Continuation + Instant SMT Escape:
+     * When a non-packed, non-quarantined compute thread simply exhausted its slice
+     * (`!(enq_flags & SCX_ENQ_WAKEUP)`) and no other tasks wait in its LLC's SPREAD_DSQ:
+     * - If its physical core sibling is idle -> stay on SCX_DSQ_LOCAL (100% L1/L2 hit!).
+     * - If its sibling is busy and a clean idle physical core exists -> dispatch directly
+     *   onto that idle core (SCX_DSQ_LOCAL_ON | idle_c) to escape SMT contention!
+     * - If all physical cores are busy -> stay on SCX_DSQ_LOCAL (zero migration/lock!). */
     if (!(enq_flags & SCX_ENQ_WAKEUP) && tctx && !tctx->last_packed && !tctx->last_quarantined &&
         scx_bpf_dsq_nr_queued(local_spread_dsq) == 0) {
         s32 sib = get_smt_sibling(task_cpu);
         struct cpu_rt_state *sib_st = get_cpu_state(sib);
-        if (!sib_st || !sib_st->is_busy) {
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, enq_flags);
-            return;
+        if (sib_st && sib_st->is_busy) {
+            s32 idle_c = scx_bpf_pick_idle_cpu(p->cpus_ptr, SCX_PICK_IDLE_CORE);
+            if (idle_c >= 0) {
+                scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)idle_c, slice_ns, enq_flags);
+                scx_bpf_kick_cpu(idle_c, SCX_KICK_IDLE);
+                return;
+            }
         }
+        scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, enq_flags);
+        return;
     }
 
     /* Fair vtime with bounded interactive credit */
@@ -1216,17 +1233,21 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
         (tctx->last_packed && !tctx->sync_wake && p->scx.weight <= 100 &&
          tctx->ewma_run_ns < 2000000ULL)
     );
-    u64 target_dsq = force_pack_dsq ? PACK_DSQ : local_spread_dsq;
-    scx_bpf_dsq_insert_vtime(p, target_dsq, slice_ns, vtime, enq_flags);
-
-    /* If a sustained spread/compute task enters its LLC SPREAD_DSQ while a physical core is idle,
-     * wake that idle core immediately (never wake sleeping C3 cores for packed/interactive bursts). */
-    if (target_dsq == local_spread_dsq && !is_interactive && tctx &&
+    /* Direct SCX_DSQ_LOCAL_ON fast-path for sustained spread/compute tasks: if a clean
+     * physical core is idle right now, dispatch straight onto its local DSQ and kick it
+     * (zero shared-DSQ lock contention, zero wake-to-dispatch hop!). */
+    if (!force_pack_dsq && !is_interactive && tctx &&
         !tctx->last_packed && !tctx->last_quarantined && ctrl && ctrl->nn_enabled) {
         s32 idle_c = scx_bpf_pick_idle_cpu(p->cpus_ptr, SCX_PICK_IDLE_CORE);
-        if (idle_c >= 0)
+        if (idle_c >= 0) {
+            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)idle_c, slice_ns, enq_flags);
             scx_bpf_kick_cpu(idle_c, SCX_KICK_IDLE);
+            return;
+        }
     }
+
+    u64 target_dsq = force_pack_dsq ? PACK_DSQ : local_spread_dsq;
+    scx_bpf_dsq_insert_vtime(p, target_dsq, slice_ns, vtime, enq_flags);
 
     /* Targeted preempt kick when an urgent interactive task waits behind heavy compute */
     if (ctrl && ctrl->nn_enabled && (is_interactive || p->scx.weight > 150)) {

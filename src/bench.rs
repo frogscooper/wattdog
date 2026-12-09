@@ -79,6 +79,7 @@ pub struct BenchOptions<'a> {
     pub guided_dvfs: bool,
     pub nn_only: bool,
     pub initial_bank: [NnWeights; 3],
+    pub calibrated_knee_pct: Option<f64>,
     pub save_weights_path: Option<&'a Path>,
     pub markdown: bool,
     pub json: bool,
@@ -145,6 +146,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             opts.guided_dvfs && !opts.nn_only,
             false,
         );
+        dvfs.set_calibrated_knee_pct(opts.calibrated_knee_pct);
         dvfs.update(
             opts.profile,
             ThermalPolicy::Balanced,
@@ -257,6 +259,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 opts.guided_dvfs && !opts.nn_only,
                 false,
             );
+            dvfs.set_calibrated_knee_pct(opts.calibrated_knee_pct);
             dvfs.update(
                 opts.profile,
                 ThermalPolicy::Balanced,
@@ -467,8 +470,7 @@ impl<'a, 'obj> LiveBenchCtx<'a, 'obj> {
         let active_pct = if ks.per_cpu.is_empty() {
             10.0
         } else {
-            let busy = ks.per_cpu.iter().filter(|c| c.is_busy).count() as f64;
-            (busy / ks.per_cpu.len() as f64) * 100.0
+            ks.per_cpu.iter().map(|c| c.util_pct).sum::<f64>() / ks.per_cpu.len() as f64
         };
         let eff_perf = if ks.nn_inferences > 0 { ks.avg_perf } else { 160.0 };
         self.dvfs.update(
@@ -580,7 +582,7 @@ fn measure_workload<F: FnOnce() -> f64 + Send>(
                 (v, w)
             });
             while !done.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(80));
+                thread::sleep(Duration::from_millis(50));
                 if !done.load(Ordering::Acquire) {
                     ctx.poll_closed_loop();
                 }
@@ -842,6 +844,59 @@ pub fn run_silicon_trainer(
     let eval_dur = Duration::from_millis(750);
     let threads = (nr_cpus / 2).clamp(2, 8);
 
+    // Phase 0: ~3s Silicon V²·f Minimum-EDP Frequency Knee Sweep (auto-discovers peak
+    // speed-per-Joule ceiling for this exact CPU, restored cleanly on drop).
+    let mut best_knee_pct: Option<f64> = None;
+    {
+        let mut sweep_dvfs = DynamicDvfsController::with_options(true, true, false, false);
+        let sweep_pts = [0.60f64, 0.68, 0.74, 0.82, 1.00];
+        let mut results: Vec<(f64, u64, f64, f64, f64, f64)> = Vec::new();
+        let mut best_edp = f64::INFINITY;
+        let mut best_idx = 0usize;
+
+        // Short warmup burst so first frequency point starts thermally/cache-consistent
+        let _ = sweep_dvfs.set_calibration_freq_pct(0.70);
+        run_fixed_compute(threads, 40_000_000);
+
+        println!("Silicon V²·f Knee Sweep (finding minimum-EDP speed-per-Joule ceiling on live RAPL):");
+        for (idx, &pct) in sweep_pts.iter().enumerate() {
+            let khz = sweep_dvfs.set_calibration_freq_pct(pct);
+            thread::sleep(Duration::from_millis(40));
+            let _ = tel.sample_fast();
+            let wt0 = Instant::now();
+            run_fixed_compute(threads, 160_000_000);
+            let wall = wt0.elapsed().as_secs_f64().max(0.05);
+            let hw = tel.sample_fast();
+            let watts = hw.primary_watts.unwrap_or(10.0);
+            let joules = watts * wall;
+            let edp = joules * wall;
+            // Minimize true EDP (Joules * Wall Time) across sub-100% V²·f knee points
+            if pct < 0.99 && edp < best_edp {
+                best_edp = edp;
+                best_idx = idx;
+                best_knee_pct = Some(pct);
+            }
+            results.push((pct, khz / 1000, wall, watts, joules, edp));
+        }
+        for (idx, (pct, mhz, wall, watts, joules, edp)) in results.iter().enumerate() {
+            let mark = if best_knee_pct.is_some() && idx == best_idx {
+                "  <-- OPTIMAL KNEE"
+            } else {
+                ""
+            };
+            println!(
+                "  {:3.0}% ({:4} MHz)  wall={:4.2}s  avg={:5.2}W  energy={:5.2}J  EDP={:4.2}{mark}",
+                pct * 100.0,
+                mhz,
+                wall,
+                watts,
+                joules,
+                edp
+            );
+        }
+        println!();
+    }
+
     for (r_idx, r_name) in [
         (0usize, "IDLE/LIGHT"),
         (1usize, "MIXED/UI  "),
@@ -955,9 +1010,12 @@ pub fn run_silicon_trainer(
     drop(dvfs);
     drop(sched);
 
-    bank.save_to(weights_path)?;
+    bank.save_to_with_knee(weights_path, best_knee_pct)?;
+    let knee_note = best_knee_pct
+        .map(|k| format!(" + calibrated V²·f knee {:.0}%", k * 100.0))
+        .unwrap_or_default();
     println!(
-        "\nSaved silicon-calibrated 3-regime Residual NN weights (18->20->4+skip Q10) -> {}",
+        "\nSaved silicon-calibrated 3-regime Residual NN weights (18->20->4+skip Q10{knee_note}) -> {}",
         weights_path.display()
     );
     Ok(())

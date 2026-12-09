@@ -289,14 +289,14 @@ fn default_weights_path() -> PathBuf {
     resolve_config_dir().join("weights.json")
 }
 
-fn load_or_prior_bank(path: &PathBuf) -> ([NnWeights; 3], Option<(u32, f64)>) {
+fn load_or_prior_bank(path: &PathBuf) -> ([NnWeights; 3], Option<(u32, f64)>, Option<f64>) {
     if path.exists() {
         match NnWeights::load_profile(path) {
             Ok(p) => {
                 let bank = p.regime_weights.unwrap_or_else(|| {
                     [p.weights.clone(), p.weights.clone(), p.weights.clone()]
                 });
-                return (bank, Some((p.generation, p.best_loss)));
+                return (bank, Some((p.generation, p.best_loss)), p.calibrated_knee_pct);
             }
             Err(e) => eprintln!(
                 "note: could not load {}: {e}; using {NN_IN}->{NN_HIDDEN}->{NN_OUT} energy-aware prior",
@@ -305,7 +305,7 @@ fn load_or_prior_bank(path: &PathBuf) -> ([NnWeights; 3], Option<(u32, f64)>) {
         }
     }
     let prior = NnWeights::energy_aware_prior();
-    ([prior.clone(), prior.clone(), prior], None)
+    ([prior.clone(), prior.clone(), prior], None, None)
 }
 
 pub fn demote_pid_os(pid: u32) -> Result<()> {
@@ -360,7 +360,7 @@ fn main() -> Result<()> {
         Commands::Tui { no_train, no_sched } => {
             let mut tel = TelemetryReader::new();
             let nr_cpus = tel.nr_cpus();
-            let (initial_bank, _) = load_or_prior_bank(&weights_path);
+            let (initial_bank, _, calibrated_knee_pct) = load_or_prior_bank(&weights_path);
             let probe = tel.sample_fast();
             let (pmin, pmax, lg, smin, smax) = profile.bounds(cli.lat_budget_us);
             let pwr_press = profile.power_pressure(probe.on_battery, probe.hwmon.cpu_temp_c);
@@ -400,6 +400,7 @@ fn main() -> Result<()> {
                     auto_hz,
                     weights_path,
                     initial_bank,
+                    calibrated_knee_pct,
                     config: file_cfg,
                 },
                 attach_err,
@@ -724,7 +725,7 @@ fn main() -> Result<()> {
         }
 
         Commands::Train { gens } => {
-            let (initial_bank, _) = load_or_prior_bank(&weights_path);
+            let (initial_bank, _, _) = load_or_prior_bank(&weights_path);
             run_silicon_trainer(
                 profile,
                 cli.lat_budget_us,
@@ -736,7 +737,7 @@ fn main() -> Result<()> {
         }
 
         Commands::Inspect => {
-            let (bank, meta) = load_or_prior_bank(&weights_path);
+            let (bank, meta, knee) = load_or_prior_bank(&weights_path);
             let weights = &bank[0];
             let (pmin, pmax, lg, smin, smax) = profile.bounds(cli.lat_budget_us);
             let nr_cpus = TelemetryReader::new().nr_cpus() as u32;
@@ -744,9 +745,12 @@ fn main() -> Result<()> {
             println!(
                 "=== wattdog Q10 residual neural network inspector ({NN_IN} -> {NN_HIDDEN} ReLU -> {NN_OUT} + W_skip, {NN_PARAM_COUNT} params × 3 regimes) ==="
             );
+            let knee_str = knee
+                .map(|k| format!(", V²·f knee {:.0}%", k * 100.0))
+                .unwrap_or_default();
             match meta {
                 Some((generation, loss)) => println!(
-                    "Source: {} (gen {generation}, best_loss {loss:.2})",
+                    "Source: {} (gen {generation}, best_loss {loss:.2}{knee_str})",
                     weights_path.display()
                 ),
                 None => println!("Source: built-in energy-aware prior (no saved weights yet)"),
@@ -929,7 +933,7 @@ fn main() -> Result<()> {
             markdown,
             json,
         } => {
-            let (bank, _) = load_or_prior_bank(&weights_path);
+            let (bank, _, calibrated_knee_pct) = load_or_prior_bank(&weights_path);
             let save_path = if save_weights {
                 Some(weights_path.as_path())
             } else {
@@ -945,6 +949,7 @@ fn main() -> Result<()> {
                 guided_dvfs,
                 nn_only,
                 initial_bank: bank,
+                calibrated_knee_pct,
                 save_weights_path: save_path,
                 markdown,
                 json,
@@ -1109,7 +1114,7 @@ fn run_headless_scheduler(
 ) -> Result<()> {
     let mut tel = TelemetryReader::new();
     let nr_cpus = tel.nr_cpus();
-    let (initial_bank, _) = load_or_prior_bank(weights_path);
+    let (initial_bank, _, calibrated_knee_pct) = load_or_prior_bank(weights_path);
     let probe = tel.sample_fast();
     let (base_pmin, pmax, lg, smin, smax) = profile.bounds(lat_budget_us);
     let pmin = perf_min_override.unwrap_or(base_pmin).clamp(64, pmax);
@@ -1135,6 +1140,7 @@ fn run_headless_scheduler(
 
     let mut dvfs =
         DynamicDvfsController::with_options(true, restore_dvfs_on_exit, guided_dvfs, auto_hz);
+    dvfs.set_calibrated_knee_pct(calibrated_knee_pct);
     dvfs.update(
         profile,
         thermal_policy,

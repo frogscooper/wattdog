@@ -86,6 +86,7 @@ pub struct TuiOptions {
     pub auto_hz: bool,
     pub weights_path: PathBuf,
     pub initial_bank: [NnWeights; 3],
+    pub calibrated_knee_pct: Option<f64>,
     pub config: WattdogConfig,
 }
 
@@ -182,6 +183,7 @@ pub fn run_tui(
 
     let mut dvfs =
         DynamicDvfsController::with_options(nn_attached, true, opts.guided_dvfs, opts.auto_hz);
+    dvfs.set_calibrated_knee_pct(opts.calibrated_knee_pct);
     let mut app_sync = AppPolicySync::new(&opts.config);
     let initial_heavy = app_sync.sync(sched.as_mut());
     if nn_attached {

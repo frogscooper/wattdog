@@ -101,6 +101,8 @@ pub struct CpuTopologyEntry {
     pub llc_id: i32,
     pub core_id: u32,
     pub capacity: u32,
+    /// Silicon-binned CPPC / preferred-core quality rank (higher = better perf/Volt!).
+    pub prefcore_rank: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -490,12 +492,28 @@ pub fn detect_cpu_topology(nr_cpus: usize) -> Vec<CpuTopologyEntry> {
             1024
         };
 
+        // Vendor-agnostic silicon-binned preferred-core rank (higher = higher MHz per Volt!):
+        // AMD CPPC prefcore_ranking -> AMD highest_perf -> normalized cpuinfo_max_freq.
+        let pref_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/amd_pstate_prefcore_ranking");
+        let hi_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/amd_pstate_highest_perf");
+        let prefcore_rank = read_u64(Path::new(&pref_path))
+            .or_else(|| read_u64(Path::new(&hi_path)))
+            .map(|v| v as u32)
+            .unwrap_or_else(|| {
+                if raw_max_freq[cpu] > 0 {
+                    ((raw_max_freq[cpu] * 1024) / global_max_freq) as u32
+                } else {
+                    100
+                }
+            });
+
         out.push(CpuTopologyEntry {
             cpu,
             smt_sibling,
             llc_id,
             core_id,
             capacity,
+            prefcore_rank,
         });
     }
     out

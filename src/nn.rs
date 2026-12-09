@@ -231,6 +231,9 @@ pub struct SavedProfile {
     /// Per-regime specialized weights: `[IdleLight, InteractiveMixed, ComputeHeavy]`.
     #[serde(default)]
     pub regime_weights: Option<[NnWeights; 3]>,
+    /// Auto-calibrated silicon minimum-Joule V²·f frequency knee fraction of `hw_max_khz` (e.g. 0.70).
+    #[serde(default)]
+    pub calibrated_knee_pct: Option<f64>,
 }
 
 fn default_version() -> u32 {
@@ -641,6 +644,17 @@ impl NnWeights {
         best_loss: f64,
         regime_weights: Option<[NnWeights; 3]>,
     ) -> Result<()> {
+        self.save_profile_full(path, generation, best_loss, regime_weights, None)
+    }
+
+    pub fn save_profile_full(
+        &self,
+        path: &Path,
+        generation: u32,
+        best_loss: f64,
+        regime_weights: Option<[NnWeights; 3]>,
+        calibrated_knee_pct: Option<f64>,
+    ) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -651,6 +665,7 @@ impl NnWeights {
             best_loss,
             weights: self.clone(),
             regime_weights,
+            calibrated_knee_pct,
         };
         let json = serde_json::to_string_pretty(&prof)?;
         fs::write(path, json).with_context(|| format!("writing weights to {}", path.display()))
@@ -1143,12 +1158,17 @@ impl RegimeCmaBank {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        self.save_to_with_knee(path, None)
+    }
+
+    pub fn save_to_with_knee(&self, path: &Path, calibrated_knee_pct: Option<f64>) -> Result<()> {
         let cur = self.active();
-        cur.best_weights.save_profile_with_regimes(
+        cur.best_weights.save_profile_full(
             path,
             self.total_generations(),
             cur.best_loss,
             Some(self.best_weights_array()),
+            calibrated_knee_pct,
         )
     }
 }

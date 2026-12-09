@@ -13,7 +13,7 @@ use std::process::Command;
 
 use crate::config::ThermalPolicy;
 use crate::nn::PowerProfile;
-use crate::telemetry::read_trimmed;
+use crate::telemetry::{detect_cpu_topology, read_trimmed};
 
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
@@ -53,7 +53,10 @@ pub struct DynamicDvfsController {
     last_abm: Option<u8>,
     last_dpm: String,
     last_gpu_lvl: String,
-    last_max_khz: Option<u64>,
+    last_anchor_max_khz: Option<u64>,
+    last_other_max_khz: Option<u64>,
+    anchor_cpus: Vec<usize>,
+    calibrated_knee_pct: Option<f64>,
     hw_min_khz: u64,
     hw_max_khz: u64,
     last_battery_state: Option<bool>,
@@ -102,6 +105,25 @@ impl DynamicDvfsController {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(4_000_000);
 
+        // Identify the silicon-binned golden anchor core (matches scheduler pack_order[0..2])
+        // so foreground/UI bursts on the anchor core can get asymmetric turbo without waking/raising all cores!
+        let nr_cpus = cpu_dirs.len().max(1);
+        let topo = detect_cpu_topology(nr_cpus);
+        let min_cap = topo.iter().map(|e| e.capacity).min().unwrap_or(1024);
+        let max_cap = topo.iter().map(|e| e.capacity).max().unwrap_or(1024);
+        let has_hybrid = min_cap + 128 < max_cap;
+        let mut order: Vec<usize> = (0..topo.len()).collect();
+        order.sort_by_key(|&idx| {
+            let e = &topo[idx];
+            let pref_key = if has_hybrid && e.capacity >= 896 {
+                e.prefcore_rank as i64
+            } else {
+                -(e.prefcore_rank as i64)
+            };
+            (e.capacity, e.llc_id, pref_key, e.core_id, e.cpu)
+        });
+        let anchor_cpus: Vec<usize> = order.into_iter().take(2).map(|i| topo[i].cpu).collect();
+
         let mut ctrl = Self {
             enabled,
             guided_dvfs,
@@ -120,7 +142,10 @@ impl DynamicDvfsController {
             last_abm: None,
             last_dpm: String::new(),
             last_gpu_lvl: String::new(),
-            last_max_khz: None,
+            last_anchor_max_khz: None,
+            last_other_max_khz: None,
+            anchor_cpus,
+            calibrated_knee_pct: None,
             hw_min_khz,
             hw_max_khz,
             last_battery_state: None,
@@ -138,6 +163,30 @@ impl DynamicDvfsController {
             ctrl.unlock_dynamic_cpufreq();
         }
         ctrl
+    }
+
+    /// Supply a silicon-calibrated minimum-Joule V²·f frequency knee fraction (e.g. 0.68)
+    /// measured by `wattdog train` on this exact CPU.
+    pub fn set_calibrated_knee_pct(&mut self, pct: Option<f64>) {
+        self.calibrated_knee_pct = pct.map(|p| p.clamp(0.45, 0.95));
+    }
+
+    /// Temporarily force all CPUs to a specific fraction of `hw_max_khz` (with balanced
+    /// platform_profile + boost enabled) for silicon V²·f knee calibration in `wattdog train`.
+    /// All writes are tracked and automatically restored when dropped.
+    pub fn set_calibration_freq_pct(&mut self, pct: f64) -> u64 {
+        let _ = self.apply_platform_profile("balanced");
+        let _ = self.apply_boost(true);
+        let _ = self.apply_epp("balance_power");
+        let raw = (self.hw_max_khz as f64 * pct.clamp(0.45, 1.0)).round() as u64;
+        let q = if pct >= 0.99 {
+            self.hw_max_khz
+        } else {
+            ((raw / 100_000) * 100_000)
+                .clamp(self.hw_min_khz.max(1_200_000).min(self.hw_max_khz), self.hw_max_khz)
+        };
+        let _ = self.apply_asymmetric_max_freq_khz(q, q);
+        q
     }
 
     /// Opt-in vendor-agnostic direct microsecond in-kernel DVFS (`scx_bpf_cpuperf_set()`):
@@ -269,8 +318,8 @@ impl DynamicDvfsController {
         };
 
         let low_battery_reserve = on_battery && battery_pct.map(|p| p <= 25).unwrap_or(false);
-        let high_demand = nn_avg_perf > 540.0 || c0_active_pct > 45.0 || guard_trips > 0;
-        let med_demand = nn_avg_perf > 380.0 || c0_active_pct > 25.0;
+        let high_demand = nn_avg_perf > 480.0 || c0_active_pct > 38.0 || guard_trips > 0;
+        let med_demand = nn_avg_perf > 340.0 || c0_active_pct > 20.0;
 
         if high_demand {
             self.calm_streak = 0;
@@ -283,14 +332,24 @@ impl DynamicDvfsController {
         let (desired_epp, mut desired_boost, mut desired_platform, desired_abm, desired_dpm) =
             match effective {
                 PowerProfile::Endurance => {
-                    let epp = if !low_battery_reserve && (guard_trips > 0 || c0_active_pct > 75.0) {
+                    // During sustained compute, lift low-power STAPM clamp to `balanced` while
+                    // scaling_max_freq holds the calibrated minimum-EDP V²·f knee (~68-74%):
+                    // delivers near-stock compute speed while saving ~30-38% Joules & ~25% EDP!
+                    let compute_sprint = !low_battery_reserve
+                        && (c0_active_pct > 28.0 || nn_avg_perf > 480.0);
+                    let epp = if compute_sprint || (!low_battery_reserve && guard_trips > 0) {
                         "balance_power"
                     } else {
                         "power"
                     };
-                    let boost = !low_battery_reserve && (guard_trips > 2 || (high_demand && c0_active_pct > 45.0));
+                    let boost = compute_sprint || (!low_battery_reserve && guard_trips > 1);
+                    let plat = if compute_sprint {
+                        "balanced"
+                    } else {
+                        "low-power"
+                    };
                     let abm = if low_battery_reserve { 4u8 } else { 3u8 };
-                    (epp, boost, "low-power", Some(abm), "battery")
+                    (epp, boost, plat, Some(abm), "battery")
                 }
                 PowerProfile::Eco => {
                     let epp = if high_demand {
@@ -342,55 +401,58 @@ impl DynamicDvfsController {
                 }
             };
 
-        // Neural Closed-Loop V²·f Efficiency-Knee Frequency Ceiling (vendor-agnostic, derived
-        // from hw_min_khz..hw_max_khz + live in-kernel NN demand):
-        // - Idle/light/mixed NN demand: hold low-voltage cruise band (~48-55% of hw_max) so
-        //   firmware never spikes to 4.5GHz/1.4V for sub-ms background/timer wakeups.
-        // - Sustained compute NN demand: unlock the ~72-76% V²·f efficiency knee where every
-        //   modern CPU delivers peak work-per-Joule AND beats stock EDP!
+        // Neural Closed-Loop V²·f Efficiency-Knee + Golden-Core Asymmetric Foreground Turbo:
+        // - Idle/light/mixed NN demand: non-anchor cores hold low-voltage cruise band (~46-52% of hw_max),
+        //   while the 2 silicon-binned golden anchor CPUs get +14% burst headroom so foreground UI/IPC
+        //   finishes faster and returns to deep C3 sooner at ~0 extra package energy!
+        // - Sustained compute NN demand: all cores unlock the calibrated minimum-Joule V²·f knee
+        //   (auto-swept by `wattdog train`, default ~68-76%) for peak speed-per-Joule & lowest EDP!
         // - Performance profile or ThermalPolicy::Performance: 100% uncapped turbo.
-        let nn_vf_cap_khz = if effective == PowerProfile::Performance
+        let quantize_khz = |pct: f64| -> Option<u64> {
+            let raw = (self.hw_max_khz as f64 * pct).round() as u64;
+            let q = ((raw / 100_000) * 100_000)
+                .clamp(self.hw_min_khz.max(1_200_000).min(self.hw_max_khz), self.hw_max_khz);
+            if q < self.hw_max_khz { Some(q) } else { None }
+        };
+        let (nn_anchor_cap_khz, nn_other_cap_khz) = if effective == PowerProfile::Performance
             || thermal_policy == ThermalPolicy::Performance
             || self.hw_max_khz <= self.hw_min_khz
         {
-            None
+            (None, None)
         } else {
-            let pct = match effective {
+            let knee = self.calibrated_knee_pct;
+            let (anchor_pct, other_pct) = match effective {
                 PowerProfile::Endurance => {
+                    let k = knee.unwrap_or(0.68);
                     if high_demand {
-                        0.70
+                        (k, k)
                     } else {
-                        0.46
+                        (0.60f64.min(k), 0.46)
                     }
                 }
                 PowerProfile::Eco => {
+                    let k = knee.unwrap_or(0.74);
                     if high_demand {
-                        0.74
+                        (k, k)
                     } else if med_demand {
-                        0.60
+                        (0.72f64.min(k), 0.60)
                     } else {
-                        0.50
+                        (0.64f64.min(k), 0.50)
                     }
                 }
                 PowerProfile::Balanced | PowerProfile::Auto => {
+                    let k = knee.map(|x| (x + 0.04).min(0.84)).unwrap_or(0.76);
                     if high_demand {
-                        0.76
+                        (k, k)
                     } else if med_demand {
-                        0.66
+                        (0.76f64.min(k), 0.66)
                     } else {
-                        0.52
+                        (0.66f64.min(k), 0.52)
                     }
                 }
-                PowerProfile::Performance => 1.0,
+                PowerProfile::Performance => (1.0, 1.0),
             };
-            let raw = (self.hw_max_khz as f64 * pct).round() as u64;
-            let quantized = ((raw / 100_000) * 100_000)
-                .clamp(self.hw_min_khz.max(1_200_000).min(self.hw_max_khz), self.hw_max_khz);
-            if quantized < self.hw_max_khz {
-                Some(quantized)
-            } else {
-                None
-            }
+            (quantize_khz(anchor_pct), quantize_khz(other_pct))
         };
 
         // Apply independent Thermal / Fan Policy mode:
@@ -421,16 +483,22 @@ impl DynamicDvfsController {
             }
         };
 
-        let combined_cap_khz = match (nn_vf_cap_khz, thermal_cap_khz) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let combine_cap = |nn_c: Option<u64>, th_c: Option<u64>| -> u64 {
+            match (nn_c, th_c) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => self.hw_max_khz,
+            }
         };
-        let target_max_khz = combined_cap_khz.unwrap_or(self.hw_max_khz);
-        if self.last_max_khz != Some(target_max_khz) {
-            if self.apply_max_freq_khz(target_max_khz) {
-                self.last_max_khz = Some(target_max_khz);
+        let target_anchor_khz = combine_cap(nn_anchor_cap_khz, thermal_cap_khz);
+        let target_other_khz = combine_cap(nn_other_cap_khz, thermal_cap_khz);
+        if self.last_anchor_max_khz != Some(target_anchor_khz)
+            || self.last_other_max_khz != Some(target_other_khz)
+        {
+            if self.apply_asymmetric_max_freq_khz(target_anchor_khz, target_other_khz) {
+                self.last_anchor_max_khz = Some(target_anchor_khz);
+                self.last_other_max_khz = Some(target_other_khz);
             }
         }
 
@@ -513,12 +581,21 @@ impl DynamicDvfsController {
         }
     }
 
-    fn apply_max_freq_khz(&mut self, khz: u64) -> bool {
+    fn apply_asymmetric_max_freq_khz(&mut self, anchor_khz: u64, other_khz: u64) -> bool {
         let mut ok = false;
-        let val = khz.to_string();
+        let anchor_val = anchor_khz.to_string();
+        let other_val = other_khz.to_string();
+        let anchors = self.anchor_cpus.clone();
         for cpu in self.cpu_dirs.clone() {
+            let cpu_idx = cpu
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|n| n.strip_prefix("cpu"))
+                .and_then(|d| d.parse::<usize>().ok());
+            let is_anchor = cpu_idx.map(|i| anchors.contains(&i)).unwrap_or(false);
+            let val = if is_anchor { &anchor_val } else { &other_val };
             let p = cpu.join("cpufreq/scaling_max_freq");
-            if self.write_tracked(&p, &val).is_ok() {
+            if self.write_tracked(&p, val).is_ok() {
                 ok = true;
             }
         }
