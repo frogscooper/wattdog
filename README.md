@@ -224,6 +224,8 @@ Global flags (usable with any subcommand):
 | `--weights <PATH>` | `~/.config/wattdog/weights.json` | Saved NN weight profile |
 | `--lat-budget-us <US>` | `2000` | p99 scheduling latency budget (hard guardrail) |
 | `--profile <MODE>` | `auto` | Power/latency profile: `auto`, `endurance`, `eco`, `balanced`, `performance` |
+| `--thermal-policy <MODE>` | `balanced` | Independent fan/thermal policy: `balanced` (78°C trim), `silent` (cool-lap ~62°C / 0 RPM), `performance` (full cooling & max clocks) |
+| `--max-temp <°C>` | policy default | Custom CPU temperature ceiling for proportional frequency control |
 | `--guided-dvfs` | `false` | Opt-in direct microsecond in-kernel DVFS (`amd_pstate=guided` / `intel_pstate=passive` + `schedutil`; restored on exit) |
 | `--no-auto-hz` | `false` | Disable automatic >60Hz → 60Hz panel downshift on battery |
 
@@ -247,8 +249,13 @@ sudo ./target/release/wattdog battery --limit 80
 ./target/release/wattdog diagnose
 ./target/release/wattdog diagnose --json
 
-# 4. Launch the 4-tab live TUI + attach in-kernel sched_ext NN + 3-regime CMA-ES
-sudo ./target/release/wattdog
+# 4. Status bar widget output (Waybar / Quickshell / Polybar / eww) & app-rule config
+./target/release/wattdog status --waybar
+./target/release/wattdog status --json
+./target/release/wattdog config --init    # customize exempt_apps, quarantine_apps & thermal_policy
+
+# 5. Launch the 4-tab live TUI + attach in-kernel sched_ext NN + 3-regime CMA-ES
+sudo ./target/release/wattdog --thermal-policy silent --max-temp 60
 
 # 5. Install persistently with udev rules + systemd auto AC/Battery daemon
 sudo ./target/release/wattdog install --with-sched --dry-run

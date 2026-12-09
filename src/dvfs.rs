@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::ThermalPolicy;
 use crate::nn::PowerProfile;
 use crate::telemetry::read_trimmed;
 
@@ -24,6 +25,7 @@ pub struct DynamicDvfsStatus {
     pub platform_profile: Option<String>,
     pub abm_level: Option<u8>,
     pub hz_downshifted: bool,
+    pub thermal_cap_mhz: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +53,9 @@ pub struct DynamicDvfsController {
     last_abm: Option<u8>,
     last_dpm: String,
     last_gpu_lvl: String,
+    last_max_khz: Option<u64>,
+    hw_min_khz: u64,
+    hw_max_khz: u64,
     last_battery_state: Option<bool>,
     calm_streak: u8,
     pub status: DynamicDvfsStatus,
@@ -89,6 +94,12 @@ impl DynamicDvfsController {
         }
 
         let (abm_paths, gpu_dpm_paths, gpu_lvl_paths) = discover_drm_power_paths();
+        let hw_min_khz = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(400_000);
+        let hw_max_khz = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(4_000_000);
 
         let mut ctrl = Self {
             enabled,
@@ -108,6 +119,9 @@ impl DynamicDvfsController {
             last_abm: None,
             last_dpm: String::new(),
             last_gpu_lvl: String::new(),
+            last_max_khz: None,
+            hw_min_khz,
+            hw_max_khz,
             last_battery_state: None,
             calm_streak: 0,
             status: DynamicDvfsStatus {
@@ -196,12 +210,15 @@ impl DynamicDvfsController {
     }
 
     /// Closed-loop update driven by the in-kernel NN's `avg_perf` (0..1024), CPU active %,
-    /// latency guardrail trips, AC/Battery state, battery %, and active `PowerProfile`.
-    /// Automatically adapts on live AC <-> Battery transitions and activates ultra-Endurance
-    /// reserve mode (ABM level 4) when battery drops below 25%.
+    /// latency guardrail trips, AC/Battery state, battery %, CPU temperature, `ThermalPolicy`,
+    /// optional `--max-temp` override, and active `PowerProfile`.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         profile: PowerProfile,
+        thermal_policy: ThermalPolicy,
+        max_temp_override_c: Option<f64>,
+        cpu_temp_c: Option<f64>,
         on_battery: bool,
         battery_pct: Option<u32>,
         nn_avg_perf: f64,
@@ -262,7 +279,7 @@ impl DynamicDvfsController {
 
         let sustained_calm = self.calm_streak >= 3;
 
-        let (desired_epp, desired_boost, desired_platform, desired_abm, desired_dpm) =
+        let (desired_epp, mut desired_boost, mut desired_platform, desired_abm, desired_dpm) =
             match effective {
                 PowerProfile::Endurance => {
                     let epp = if !low_battery_reserve && (guard_trips > 0 || c0_active_pct > 75.0) {
@@ -313,6 +330,41 @@ impl DynamicDvfsController {
                     ("performance", true, "performance", Some(0u8), "performance")
                 }
             };
+
+        // Apply independent Thermal / Fan Policy mode:
+        // - Silent: low-power/quiet EC fan curve + proportional scaling_max_freq trim near target °C
+        // - Performance: full-cooling performance EC fan curve + unlocked boost & full max clocks
+        // - Balanced: gentle thermal safety trim only above 78°C (or custom --max-temp)
+        let thermal_cap_khz = match thermal_policy {
+            ThermalPolicy::Performance => {
+                desired_platform = "performance";
+                desired_boost = true;
+                None
+            }
+            ThermalPolicy::Silent => {
+                desired_platform = "low-power";
+                let target_c = max_temp_override_c
+                    .or_else(|| thermal_policy.default_max_temp_c())
+                    .unwrap_or(62.0);
+                if cpu_temp_c.map(|t| t >= target_c - 3.0).unwrap_or(false) {
+                    desired_boost = false;
+                }
+                self.compute_thermal_cap_khz(cpu_temp_c, target_c)
+            }
+            ThermalPolicy::Balanced => {
+                let target_c = max_temp_override_c
+                    .or_else(|| thermal_policy.default_max_temp_c())
+                    .unwrap_or(78.0);
+                self.compute_thermal_cap_khz(cpu_temp_c, target_c)
+            }
+        };
+
+        let target_max_khz = thermal_cap_khz.unwrap_or(self.hw_max_khz);
+        if self.last_max_khz != Some(target_max_khz) {
+            if self.apply_max_freq_khz(target_max_khz) {
+                self.last_max_khz = Some(target_max_khz);
+            }
+        }
 
         if desired_epp != self.last_epp {
             self.apply_epp(desired_epp);
@@ -365,7 +417,42 @@ impl DynamicDvfsController {
             },
             abm_level: self.last_abm,
             hz_downshifted: self.hz_restore.is_some(),
+            thermal_cap_mhz: thermal_cap_khz.map(|k| (k / 1000) as u32),
         };
+    }
+
+    /// Proportional frequency ceiling controller: linearly scales `scaling_max_freq`
+    /// between `(target - 6°C)` and `(target + 4°C)` down to `max(hw_min, 1200 MHz)`.
+    fn compute_thermal_cap_khz(&self, cpu_temp_c: Option<f64>, target_c: f64) -> Option<u64> {
+        let temp = cpu_temp_c?;
+        let ramp_start = target_c - 6.0;
+        if temp <= ramp_start {
+            return None;
+        }
+        let frac = ((temp - ramp_start) / 10.0).clamp(0.0, 1.0);
+        let floor_khz = self.hw_min_khz.max(1_200_000).min(self.hw_max_khz);
+        let span = self.hw_max_khz.saturating_sub(floor_khz) as f64;
+        let raw_khz = self.hw_max_khz as f64 - frac * span;
+        // Quantize to 100 MHz steps to avoid noisy sysfs writes
+        let quantized = ((raw_khz / 100_000.0).round() as u64 * 100_000)
+            .clamp(floor_khz, self.hw_max_khz);
+        if quantized >= self.hw_max_khz {
+            None
+        } else {
+            Some(quantized)
+        }
+    }
+
+    fn apply_max_freq_khz(&mut self, khz: u64) -> bool {
+        let mut ok = false;
+        let val = khz.to_string();
+        for cpu in self.cpu_dirs.clone() {
+            let p = cpu.join("cpufreq/scaling_max_freq");
+            if self.write_tracked(&p, &val).is_ok() {
+                ok = true;
+            }
+        }
+        ok
     }
 
     fn apply_epp(&mut self, target: &str) {

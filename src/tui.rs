@@ -23,6 +23,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::config::{AppPolicySync, ThermalPolicy, WattdogConfig};
 use crate::dvfs::DynamicDvfsController;
 use crate::nn::{
     EvalMetrics, NnWeights, PowerProfile, RegimeCmaBank, FEATURE_NAMES, HIDDEN_NAMES, NN_IN,
@@ -79,16 +80,22 @@ pub struct TuiOptions {
     pub train_enabled: bool,
     pub lat_budget_us: u64,
     pub profile: PowerProfile,
+    pub thermal_policy: ThermalPolicy,
+    pub max_temp_c: Option<f64>,
     pub guided_dvfs: bool,
     pub auto_hz: bool,
     pub weights_path: PathBuf,
     pub initial_bank: [NnWeights; 3],
+    pub config: WattdogConfig,
 }
 
 struct AppState {
     tab: Tab,
     show_help: bool,
     profile: PowerProfile,
+    thermal_policy: ThermalPolicy,
+    max_temp_c: Option<f64>,
+    heavy_app_active: Option<String>,
     lat_budget_us: u64,
     topology: Vec<CpuTopologyEntry>,
 
@@ -175,9 +182,14 @@ pub fn run_tui(
 
     let mut dvfs =
         DynamicDvfsController::with_options(nn_attached, true, opts.guided_dvfs, opts.auto_hz);
+    let mut app_sync = AppPolicySync::new(&opts.config);
+    let initial_heavy = app_sync.sync(sched.as_mut());
     if nn_attached {
         dvfs.update(
             opts.profile,
+            opts.thermal_policy,
+            opts.max_temp_c,
+            hw.hwmon.cpu_temp_c,
             hw.on_battery,
             hw.battery.as_ref().map(|b| b.capacity_pct),
             256.0,
@@ -194,6 +206,9 @@ pub fn run_tui(
         tab: Tab::Overview,
         show_help: false,
         profile: opts.profile,
+        thermal_policy: opts.thermal_policy,
+        max_temp_c: opts.max_temp_c,
+        heavy_app_active: initial_heavy,
         lat_budget_us: opts.lat_budget_us,
         topology,
         watt_history: Vec::with_capacity(120),
@@ -239,6 +254,7 @@ pub fn run_tui(
 
     let tick_rate = Duration::from_millis(500);
     let mut last_tick = Instant::now();
+    let mut last_app_sync = Instant::now();
 
     let res = (|| -> Result<()> {
         loop {
@@ -314,6 +330,19 @@ pub fn run_tui(
                                     }
                                 }
                             }
+                        }
+                        KeyCode::Char('f') => {
+                            state.thermal_policy = state.thermal_policy.next();
+                            push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
+                            state.status_msg = format!(
+                                "Thermal/Fan policy -> {} ({})",
+                                state.thermal_policy.label(),
+                                match state.thermal_policy {
+                                    ThermalPolicy::Silent => "quiet fan, cool-lap ~62°C cap",
+                                    ThermalPolicy::Balanced => "balanced, trim only above 78°C",
+                                    ThermalPolicy::Performance => "full fan cooling & max clocks",
+                                }
+                            );
                         }
                         KeyCode::Char('p') => {
                             state.profile = state.profile.next();
@@ -539,6 +568,12 @@ pub fn run_tui(
                     }
                 }
 
+                // Periodically sync config.json exempt/quarantine app rules & heavy game/build boost (~2s)
+                if last_app_sync.elapsed() >= Duration::from_secs(2) {
+                    last_app_sync = Instant::now();
+                    state.heavy_app_active = app_sync.sync(sched.as_mut());
+                }
+
                 // Keep kernel AC/Battery + thermal power_pressure + core-cap + dynamic DVFS synchronized live
                 push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
 
@@ -669,16 +704,28 @@ fn push_live_ctrl(
     dvfs: &mut DynamicDvfsController,
 ) {
     if let Some(s) = sched {
-        let (pmin, pmax, lg, smin, smax) = state.profile.bounds(state.lat_budget_us);
-        let pp = state
-            .profile
-            .power_pressure(state.hw.on_battery, state.hw.hwmon.cpu_temp_c);
-        let cap = state
-            .profile
-            .active_cpu_cap(state.topology.len(), state.hw.on_battery);
+        // Temporarily lift Endurance/Eco caps if a heavy game/build app is detected (unless locked Performance)
+        let eff_profile = if state.heavy_app_active.is_some()
+            && matches!(state.profile, PowerProfile::Auto | PowerProfile::Eco)
+        {
+            if state.hw.on_battery {
+                PowerProfile::Balanced
+            } else {
+                PowerProfile::Performance
+            }
+        } else {
+            state.profile
+        };
+
+        let (pmin, pmax, lg, smin, smax) = eff_profile.bounds(state.lat_budget_us);
+        let pp = eff_profile.power_pressure(state.hw.on_battery, state.hw.hwmon.cpu_temp_c);
+        let cap = eff_profile.active_cpu_cap(state.topology.len(), state.hw.on_battery);
         let _ = s.update_ctrl_live(pmin, pmax, lg, smin, smax, pp, cap);
         dvfs.update(
-            state.profile,
+            eff_profile,
+            state.thermal_policy,
+            state.max_temp_c,
+            state.hw.hwmon.cpu_temp_c,
             state.hw.on_battery,
             state.hw.battery.as_ref().map(|b| b.capacity_pct),
             state.kstats.avg_perf,
@@ -806,6 +853,16 @@ fn draw_header(f: &mut Frame, area: Rect, s: &AppState) {
         })
         .unwrap_or_else(|| "AC".into());
 
+    let therm_color = match s.thermal_policy {
+        ThermalPolicy::Silent => Color::LightCyan,
+        ThermalPolicy::Balanced => Color::DarkGray,
+        ThermalPolicy::Performance => Color::LightRed,
+    };
+    let therm_badge = Span::styled(
+        format!(" {} ", s.thermal_policy.label()),
+        Style::default().bg(therm_color).fg(Color::Black),
+    );
+
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             " WATTDOG ",
@@ -816,6 +873,8 @@ fn draw_header(f: &mut Frame, area: Rect, s: &AppState) {
         mode_badge,
         Span::raw(" "),
         prof_badge,
+        Span::raw(" "),
+        therm_badge,
         Span::raw(" │ "),
         Span::styled(
             watt_str,
@@ -1690,7 +1749,7 @@ fn draw_footer(f: &mut Frame, area: Rect, s: &AppState) {
     let lines = vec![
         Line::styled(&s.status_msg, Style::default().fg(Color::LightGreen)),
         Line::styled(
-            " [1-4/Tab] Views  [p] Profile  [e] Endurance  [t] Train  [n] A/B  [a] Apply  [r] Restore  [s] Save  [?] Help  [q] Quit",
+            " [1-4/Tab] Views  [p] Profile  [f] Fan/Therm  [e] Endurance  [t] Train  [d/u] Demote  [a/r] Sysfs  [?] Help  [q] Quit",
             Style::default().fg(Color::DarkGray),
         ),
     ];
@@ -1716,6 +1775,7 @@ fn draw_help_overlay(f: &mut Frame, area: Rect) {
         Line::raw(""),
         Line::raw("  1 / 2 / 3 / 4, Tab   Switch between Overview, Cores&NN, Latency, Optimize"),
         Line::raw("  p                    Cycle profile (AUTO / ENDUR / ECO / BALANCED / PERF)"),
+        Line::raw("  f                    Cycle thermal/fan policy (BALANCED / SILENT / PERF)"),
         Line::raw("  e                    Apply all ENDURANCE max-battery-hours tweaks now"),
         Line::raw("  t                    Pause / resume live Antithetic CMA-ES training"),
         Line::raw("  n                    Toggle in-kernel NN On/Off (records live A/B Watts)"),

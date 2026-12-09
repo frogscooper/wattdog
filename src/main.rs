@@ -2,6 +2,7 @@ mod battery;
 mod bench;
 mod bpf_intf;
 mod bpf_skel;
+mod config;
 mod dvfs;
 mod install;
 mod nn;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::battery::{print_battery_report, set_battery_limit};
 use crate::bench::{run_benchmark, BenchOptions};
+use crate::config::{default_config_path, AppPolicySync, ThermalPolicy, WattdogConfig};
 use crate::dvfs::DynamicDvfsController;
 use crate::install::{install_wattdog, uninstall_wattdog};
 use crate::nn::{
@@ -34,7 +36,7 @@ use crate::optimize::{
     generate_systemd_export, park_smt_siblings, restore_snapshot, HardwareTweak, OptimizeMode,
 };
 use crate::scheduler::{SchedulerConfig, WattdogScheduler};
-use crate::telemetry::{resolve_config_dir, HardwareSnapshot, TelemetryReader};
+use crate::telemetry::{read_trimmed, resolve_config_dir, HardwareSnapshot, TelemetryReader};
 use crate::tui::{run_tui, TuiOptions};
 
 #[derive(Parser)]
@@ -52,9 +54,17 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 2000)]
     lat_budget_us: u64,
 
-    /// Power/latency profile (auto adapts to AC/Battery + CPU temperature)
-    #[arg(long, global = true, value_enum, default_value_t = PowerProfile::Auto)]
-    profile: PowerProfile,
+    /// Power/latency profile (defaults to config.json or `auto`)
+    #[arg(long, global = true, value_enum)]
+    profile: Option<PowerProfile>,
+
+    /// Thermal / fan policy mode: `balanced` (78°C trim), `silent` (cool-lap ~62°C / 0 RPM), or `performance` (full fan cooling & max clocks)
+    #[arg(long, global = true, value_enum)]
+    thermal_policy: Option<ThermalPolicy>,
+
+    /// Custom CPU temperature ceiling in °C for proportional frequency control (used in silent/balanced thermal policies)
+    #[arg(long, global = true)]
+    max_temp: Option<f64>,
 
     /// Opt-in direct microsecond in-kernel DVFS (switches amd_pstate=guided / intel_pstate=passive + schedutil; restored on exit)
     #[arg(long, global = true)]
@@ -124,6 +134,24 @@ enum Commands {
     Undemote {
         /// Process ID (PID) to restore
         pid: u32,
+    },
+
+    /// Compact single-line power/battery/thermal output for status bars (Waybar, Quickshell, Polybar, eww)
+    Status {
+        /// Emit Waybar-compatible JSON (`{"text","tooltip","class","alt"}`)
+        #[arg(long)]
+        waybar: bool,
+
+        /// Emit structured machine-readable JSON for custom bars/scripts
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect or initialize `~/.config/wattdog/config.json` (app rules, default profile & fan policy)
+    Config {
+        /// Write default `~/.config/wattdog/config.json` so you can customize exempt/quarantine apps
+        #[arg(long)]
+        init: bool,
     },
 
     /// Inspect battery health, cycles, and manage vendor-agnostic charge thresholds
@@ -305,8 +333,14 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    let cfg_path = default_config_path();
+    let file_cfg = WattdogConfig::load_or_default(&cfg_path);
+    let profile = cli.profile.unwrap_or(file_cfg.profile);
+    let thermal_policy = cli.thermal_policy.unwrap_or(file_cfg.thermal_policy);
+    let max_temp_c = cli.max_temp.or(file_cfg.max_temp_c);
+    let guided_dvfs = cli.guided_dvfs || file_cfg.guided_dvfs;
     let weights_path = cli.weights.unwrap_or_else(default_weights_path);
-    let auto_hz = !cli.no_auto_hz;
+    let auto_hz = !cli.no_auto_hz && file_cfg.auto_hz;
 
     match cli.command.unwrap_or(Commands::Tui {
         no_train: false,
@@ -317,11 +351,9 @@ fn main() -> Result<()> {
             let nr_cpus = tel.nr_cpus();
             let (initial_bank, _) = load_or_prior_bank(&weights_path);
             let probe = tel.sample_fast();
-            let (pmin, pmax, lg, smin, smax) = cli.profile.bounds(cli.lat_budget_us);
-            let pwr_press = cli
-                .profile
-                .power_pressure(probe.on_battery, probe.hwmon.cpu_temp_c);
-            let cpu_cap = cli.profile.active_cpu_cap(nr_cpus, probe.on_battery);
+            let (pmin, pmax, lg, smin, smax) = profile.bounds(cli.lat_budget_us);
+            let pwr_press = profile.power_pressure(probe.on_battery, probe.hwmon.cpu_temp_c);
+            let cpu_cap = profile.active_cpu_cap(nr_cpus, probe.on_battery);
 
             let mut open_obj = MaybeUninit::<OpenObject>::uninit();
             let (sched, attach_err) = if no_sched {
@@ -350,11 +382,14 @@ fn main() -> Result<()> {
                 TuiOptions {
                     train_enabled: !no_train,
                     lat_budget_us: cli.lat_budget_us,
-                    profile: cli.profile,
-                    guided_dvfs: cli.guided_dvfs,
+                    profile,
+                    thermal_policy,
+                    max_temp_c,
+                    guided_dvfs,
                     auto_hz,
                     weights_path,
                     initial_bank,
+                    config: file_cfg,
                 },
                 attach_err,
             )
@@ -365,15 +400,18 @@ fn main() -> Result<()> {
             eval_ms,
             perf_min,
         } => run_headless_scheduler(
-            cli.profile,
+            profile,
+            thermal_policy,
+            max_temp_c,
             cli.lat_budget_us,
             &weights_path,
             !no_train,
             eval_ms,
             perf_min,
             true,
-            cli.guided_dvfs,
+            guided_dvfs,
             auto_hz,
+            &file_cfg,
         ),
 
         Commands::Diagnose { json } => {
@@ -646,6 +684,27 @@ fn main() -> Result<()> {
             Ok(())
         }
 
+        Commands::Status { waybar, json } => print_status(waybar, json),
+
+        Commands::Config { init } => {
+            if init {
+                file_cfg.save(&cfg_path)?;
+                println!("Wrote default config -> {}", cfg_path.display());
+            } else {
+                println!(
+                    "# Effective config ({}{})\n{}",
+                    cfg_path.display(),
+                    if cfg_path.exists() {
+                        ""
+                    } else {
+                        " — defaults; run `wattdog config --init` to create"
+                    },
+                    serde_json::to_string_pretty(&file_cfg)?
+                );
+            }
+            Ok(())
+        }
+
         Commands::Battery { limit, start } => {
             if let Some(lim) = limit {
                 set_battery_limit(lim, start)?;
@@ -656,7 +715,7 @@ fn main() -> Result<()> {
         Commands::Inspect => {
             let (bank, meta) = load_or_prior_bank(&weights_path);
             let weights = &bank[0];
-            let (pmin, pmax, lg, smin, smax) = cli.profile.bounds(cli.lat_budget_us);
+            let (pmin, pmax, lg, smin, smax) = profile.bounds(cli.lat_budget_us);
 
             println!(
                 "=== wattdog Q10 neural network inspector ({NN_IN} -> {NN_HIDDEN} ReLU -> {NN_OUT}, {NN_PARAM_COUNT} params × 3 regimes) ==="
@@ -669,8 +728,9 @@ fn main() -> Result<()> {
                 None => println!("Source: built-in energy-aware prior (no saved weights yet)"),
             }
             println!(
-                "Profile: {} | cpuperf=[{pmin}..{pmax}] | slice=[{:.1}..{:.1}ms] | lat_guard={lg}µs\n",
-                cli.profile.label(),
+                "Profile: {} | Thermal: {} | cpuperf=[{pmin}..{pmax}] | slice=[{:.1}..{:.1}ms] | lat_guard={lg}µs\n",
+                profile.label(),
+                thermal_policy.label(),
                 smin as f64 / 1000.0,
                 smax as f64 / 1000.0
             );
@@ -813,14 +873,17 @@ fn main() -> Result<()> {
                 );
                 return run_headless_scheduler(
                     PowerProfile::Endurance,
+                    thermal_policy,
+                    max_temp_c,
                     cli.lat_budget_us,
                     &weights_path,
                     true,
                     1500,
                     None,
                     false,
-                    cli.guided_dvfs,
+                    guided_dvfs,
                     auto_hz,
+                    &file_cfg,
                 );
             }
             Ok(())
@@ -847,7 +910,7 @@ fn main() -> Result<()> {
                 rounds,
                 cooldown_secs: cooldown,
                 lat_budget_us: cli.lat_budget_us,
-                profile: cli.profile,
+                profile,
                 initial_weights: bank[0].clone(),
                 save_weights_path: save_path,
                 markdown,
@@ -867,7 +930,7 @@ fn main() -> Result<()> {
             with_sched,
             endurance,
             dry_run,
-        } => install_wattdog(with_sched, endurance, cli.guided_dvfs, dry_run),
+        } => install_wattdog(with_sched, endurance, guided_dvfs, dry_run),
 
         Commands::Uninstall { restore } => uninstall_wattdog(restore),
     }
@@ -999,6 +1062,8 @@ fn run_optimize_verify(snap: &std::path::Path, mode: OptimizeMode) -> Result<()>
 #[allow(clippy::too_many_arguments)]
 fn run_headless_scheduler(
     profile: PowerProfile,
+    thermal_policy: ThermalPolicy,
+    max_temp_c: Option<f64>,
     lat_budget_us: u64,
     weights_path: &PathBuf,
     train: bool,
@@ -1007,6 +1072,7 @@ fn run_headless_scheduler(
     restore_dvfs_on_exit: bool,
     guided_dvfs: bool,
     auto_hz: bool,
+    file_cfg: &WattdogConfig,
 ) -> Result<()> {
     let mut tel = TelemetryReader::new();
     let nr_cpus = tel.nr_cpus();
@@ -1031,10 +1097,16 @@ fn run_headless_scheduler(
 
     let mut open_obj = MaybeUninit::<OpenObject>::uninit();
     let mut sched = WattdogScheduler::attach(&mut open_obj, nr_cpus, &initial_bank[0], &cfg)?;
+    let mut app_sync = AppPolicySync::new(file_cfg);
+    let _ = app_sync.sync(Some(&mut sched));
+
     let mut dvfs =
         DynamicDvfsController::with_options(true, restore_dvfs_on_exit, guided_dvfs, auto_hz);
     dvfs.update(
         profile,
+        thermal_policy,
+        max_temp_c,
+        probe.hwmon.cpu_temp_c,
         probe.on_battery,
         probe.battery.as_ref().map(|b| b.capacity_pct),
         256.0,
@@ -1049,8 +1121,9 @@ fn run_headless_scheduler(
     })?;
 
     println!(
-        "wattdog attached to sched_ext ({nr_cpus} CPUs | Q10 {NN_IN}->{NN_HIDDEN}->{NN_OUT} ({NN_PARAM_COUNT}×3 regimes) | profile={} | core_cap={} | dvfs={} | budget={lg}µs)",
+        "wattdog attached to sched_ext ({nr_cpus} CPUs | Q10 {NN_IN}->{NN_HIDDEN}->{NN_OUT} ({NN_PARAM_COUNT}×3 regimes) | profile={} | {} | core_cap={} | dvfs={} | budget={lg}µs)",
         profile.label(),
+        thermal_policy.label(),
         if cpu_cap == 0 {
             "all".into()
         } else {
@@ -1078,11 +1151,29 @@ fn run_headless_scheduler(
         let ks = sched.read_stats_delta();
         let watts = hw.primary_watts.unwrap_or(0.0);
 
-        let live_pp = profile.power_pressure(hw.on_battery, hw.hwmon.cpu_temp_c);
-        let live_cap = profile.active_cpu_cap(nr_cpus, hw.on_battery);
-        let _ = sched.update_ctrl_live(pmin, pmax, lg, smin, smax, live_pp, live_cap);
+        let heavy_app = app_sync.sync(Some(&mut sched));
+        let eff_profile = if heavy_app.is_some()
+            && matches!(profile, PowerProfile::Auto | PowerProfile::Eco)
+        {
+            if hw.on_battery {
+                PowerProfile::Balanced
+            } else {
+                PowerProfile::Performance
+            }
+        } else {
+            profile
+        };
+
+        let (epmin, epmax, elg, esmin, esmax) = eff_profile.bounds(lat_budget_us);
+        let eff_pmin = perf_min_override.unwrap_or(epmin).clamp(64, epmax);
+        let live_pp = eff_profile.power_pressure(hw.on_battery, hw.hwmon.cpu_temp_c);
+        let live_cap = eff_profile.active_cpu_cap(nr_cpus, hw.on_battery);
+        let _ = sched.update_ctrl_live(eff_pmin, epmax, elg, esmin, esmax, live_pp, live_cap);
         dvfs.update(
-            profile,
+            eff_profile,
+            thermal_policy,
+            max_temp_c,
+            hw.hwmon.cpu_temp_c,
             hw.on_battery,
             hw.battery.as_ref().map(|b| b.capacity_pct),
             ks.avg_perf,
@@ -1152,6 +1243,145 @@ fn run_headless_scheduler(
     println!("Detaching wattdog cleanly...");
     drop(dvfs);
     drop(sched);
+    Ok(())
+}
+
+fn print_status(waybar: bool, json: bool) -> Result<()> {
+    let mut tel = TelemetryReader::new();
+    let _ = tel.sample_fast();
+    thread::sleep(Duration::from_millis(300));
+    let hw = tel.sample_fast();
+
+    let scx_state = read_trimmed("/sys/kernel/sched_ext/state").unwrap_or_else(|| "off".into());
+    let scx_ops = read_trimmed("/sys/kernel/sched_ext/root/ops").unwrap_or_default();
+    let scx_active = scx_state == "enabled";
+    let display_w = hw.system_watts.or(hw.primary_watts);
+
+    if waybar {
+        let w_s = display_w
+            .map(|w| format!("{w:.1}W"))
+            .unwrap_or_else(|| "—".into());
+        let h_s = hw
+            .projected_hours
+            .map(|h| format!(" · {h:.1}h"))
+            .unwrap_or_default();
+        let icon = if hw.on_battery { "🔋" } else { "⚡" };
+        let text = format!("{icon} {w_s}{h_s}");
+        let class = if scx_active {
+            "wattdog-active"
+        } else if hw.epp == "power" && hw.boost_enabled == Some(false) {
+            "wattdog-endurance"
+        } else {
+            "wattdog-idle"
+        };
+        let mut tip = Vec::new();
+        if let Some(sw) = hw.system_watts {
+            tip.push(format!("Whole System (BAT0): {sw:.2} W"));
+        }
+        if let Some(cw) = hw.rapl.package_w.or(hw.hwmon.soc_power_w) {
+            tip.push(format!("CPU / SoC: {cw:.2} W"));
+        }
+        if let Some(h) = hw.projected_hours {
+            tip.push(format!("Est. Runtime: {h:.1} hrs"));
+        }
+        if let Some(t) = hw.hwmon.cpu_temp_c {
+            let fan = hw
+                .hwmon
+                .fan_rpm
+                .map(|r| format!(" · Fan {r} RPM"))
+                .unwrap_or_default();
+            tip.push(format!("CPU Temp: {t:.1}°C{fan}"));
+        }
+        tip.push(format!(
+            "Deep-C: {:.1}% · Avg Freq: {:.0} MHz",
+            hw.deepest_cstate_pct, hw.avg_freq_mhz
+        ));
+        tip.push(format!(
+            "Gov: {} · EPP: {} · Boost: {}",
+            hw.governor,
+            hw.epp,
+            hw.boost_enabled
+                .map(|b| if b { "on" } else { "off" })
+                .unwrap_or("n/a")
+        ));
+        tip.push(format!(
+            "sched_ext: {}",
+            if scx_active {
+                if scx_ops.is_empty() {
+                    "enabled".into()
+                } else {
+                    format!("enabled ({scx_ops})")
+                }
+            } else {
+                "off".into()
+            }
+        ));
+        let payload = serde_json::json!({
+            "text": text,
+            "tooltip": tip.join("\n"),
+            "class": class,
+            "alt": if hw.on_battery { "battery" } else { "ac" }
+        });
+        println!("{payload}");
+        return Ok(());
+    }
+
+    if json {
+        let payload = serde_json::json!({
+            "watts": display_w,
+            "sys_watts": hw.system_watts,
+            "cpu_watts": hw.rapl.package_w.or(hw.hwmon.soc_power_w),
+            "platform_watts": hw.platform_watts,
+            "hours_left": hw.projected_hours,
+            "battery_pct": hw.battery.as_ref().map(|b| b.capacity_pct),
+            "on_battery": hw.on_battery,
+            "temp_c": hw.hwmon.cpu_temp_c,
+            "fan_rpm": hw.hwmon.fan_rpm,
+            "deep_c_pct": hw.deepest_cstate_pct,
+            "avg_freq_mhz": hw.avg_freq_mhz,
+            "governor": hw.governor,
+            "epp": hw.epp,
+            "boost": hw.boost_enabled,
+            "abm_level": hw.abm_level,
+            "sched_ext_active": scx_active,
+            "sched_ext_ops": scx_ops,
+        });
+        println!("{payload}");
+        return Ok(());
+    }
+
+    let w_s = display_w
+        .map(|w| format!("{w:.2}W"))
+        .unwrap_or_else(|| "n/a".into());
+    let h_s = hw
+        .projected_hours
+        .map(|h| format!(" ({h:.1}h)"))
+        .unwrap_or_default();
+    let t_s = hw
+        .hwmon
+        .cpu_temp_c
+        .map(|t| format!("{t:.0}°C"))
+        .unwrap_or_else(|| "—".into());
+    let f_s = hw
+        .hwmon
+        .fan_rpm
+        .map(|r| format!("{r}rpm"))
+        .unwrap_or_else(|| "—".into());
+    println!(
+        "{w_s}{h_s} | {t_s} | {f_s} | DeepC {:.0}% | {}/{} | scx:{}",
+        hw.deepest_cstate_pct,
+        hw.governor,
+        hw.epp,
+        if scx_active {
+            if scx_ops.is_empty() {
+                "on"
+            } else {
+                &scx_ops
+            }
+        } else {
+            "off"
+        }
+    );
     Ok(())
 }
 

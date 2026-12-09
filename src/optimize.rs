@@ -442,17 +442,21 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
         }
     }
 
-    // 8b. Idle Bluetooth radio soft-block (ONLY when ZERO BT devices are connected!)
+    // 8b. Idle Bluetooth radio soft-block across ALL bluetooth rfkill nodes (ONLY when 0 devices connected!)
     if endurance {
-        if let Some((rfkill_path, rf_name, is_blocked)) = detect_primary_bluetooth_rfkill() {
+        let bt_nodes = detect_all_bluetooth_rfkills();
+        if !bt_nodes.is_empty() {
+            let all_blocked = bt_nodes.iter().all(|(_, _, blocked)| *blocked);
             let has_connected = bluetooth_has_connected_devices();
+            let names: Vec<&str> = bt_nodes.iter().map(|(_, n, _)| n.as_str()).collect();
+            let primary_path = bt_nodes[0].0.clone();
             tweaks.push(HardwareTweak {
-                id: format!("bt-idle-{rf_name}"),
+                id: "bt-idle-all".into(),
                 category: TweakCategory::Bluetooth,
-                label: format!("Idle Bluetooth radio ({rf_name})"),
-                path: rfkill_path,
-                is_optimal: is_blocked || has_connected,
-                current: if is_blocked {
+                label: format!("Idle Bluetooth radio ({})", names.join("+")),
+                path: primary_path,
+                is_optimal: all_blocked || has_connected,
+                current: if all_blocked {
                     "off".into()
                 } else if has_connected {
                     "in-use".into()
@@ -468,7 +472,7 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
                 note: if has_connected {
                     "Active Bluetooth device connected — protected from power-off".into()
                 } else {
-                    "Soft-blocks idle Bluetooth radio when 0 devices are connected (~0.3-0.6W)"
+                    "Soft-blocks all idle Bluetooth rfkill switches when 0 devices connected (~0.3-0.6W)"
                         .into()
                 },
             });
@@ -758,10 +762,13 @@ fn set_wifi_power_save(iface: &str, state: &str) -> Result<(), String> {
     }
 }
 
-/// Discover primary Bluetooth rfkill soft-block path (vendor-agnostic across all BT chipsets).
-fn detect_primary_bluetooth_rfkill() -> Option<(PathBuf, String, bool)> {
-    let entries = fs::read_dir("/sys/class/rfkill").ok()?;
-    let mut best: Option<(PathBuf, String, bool)> = None;
+/// Discover ALL Bluetooth rfkill soft-block paths (platform switch + HCI controller),
+/// vendor-agnostic across ThinkPad, Dell, ASUS, Intel, Qualcomm, Realtek, MediaTek.
+fn detect_all_bluetooth_rfkills() -> Vec<(PathBuf, String, bool)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/rfkill") else {
+        return out;
+    };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
     for p in paths {
@@ -772,18 +779,13 @@ fn detect_primary_bluetooth_rfkill() -> Option<(PathBuf, String, bool)> {
         let Some(soft_val) = read_trimmed(soft_path.to_string_lossy().as_ref()) else {
             continue;
         };
+        let hard_val = read_trimmed(p.join("hard").to_string_lossy().as_ref()).unwrap_or_default();
         let name = read_trimmed(p.join("name").to_string_lossy().as_ref())
             .unwrap_or_else(|| p.file_name().unwrap_or_default().to_string_lossy().to_string());
-        let is_blocked = soft_val == "1";
-        // Prefer hci0 over vendor ACPI switch if both exist
-        if name.starts_with("hci") {
-            return Some((soft_path, name, is_blocked));
-        }
-        if best.is_none() {
-            best = Some((soft_path, name, is_blocked));
-        }
+        let is_blocked = soft_val == "1" || hard_val == "1";
+        out.push((soft_path, name, is_blocked));
     }
-    best
+    out
 }
 
 /// Returns true if ANY Bluetooth device is actively connected (checks kernel sysfs ACL links first,
@@ -892,17 +894,23 @@ fn apply_one_internal(tw: &HardwareTweak, snapshot: &mut TweakSnapshot) -> Resul
         snapshot.values.entry(key).or_insert(tw.current.clone());
         return set_wifi_power_save(iface, &tw.target);
     }
-    if tw.id.starts_with("bt-idle-") {
-        let key = tw.path.to_string_lossy().to_string();
-        let prev = read_trimmed(&key).unwrap_or_else(|| "0".into());
+    if tw.id == "bt-idle-all" || tw.id.starts_with("bt-idle-") {
+        let nodes = detect_all_bluetooth_rfkills();
         let raw = if tw.target == "off" { "1" } else { "0" };
-        return match fs::write(&tw.path, format!("{raw}\n")) {
-            Ok(()) => {
-                snapshot.values.entry(key).or_insert(prev);
-                Ok(())
+        let mut ok_any = false;
+        let mut last_err = String::new();
+        for (p, _, _) in nodes {
+            let key = p.to_string_lossy().to_string();
+            let prev = read_trimmed(&key).unwrap_or_else(|| "0".into());
+            match fs::write(&p, format!("{raw}\n")) {
+                Ok(()) => {
+                    snapshot.values.entry(key).or_insert(prev);
+                    ok_any = true;
+                }
+                Err(e) => last_err = format!("{}: {e}", tw.id),
             }
-            Err(e) => Err(format!("{}: {e}", tw.id)),
-        };
+        }
+        return if ok_any { Ok(()) } else { Err(last_err) };
     }
 
     let key = tw.path.to_string_lossy().to_string();

@@ -16,6 +16,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::config::ThermalPolicy;
 use crate::dvfs::DynamicDvfsController;
 use crate::nn::{EvalMetrics, NnWeights, OnlineCmaEs, PowerProfile};
 use crate::scheduler::{SchedulerConfig, WattdogScheduler};
@@ -131,6 +132,9 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
         let mut dvfs = DynamicDvfsController::new(true, true);
         dvfs.update(
             opts.profile,
+            ThermalPolicy::Balanced,
+            None,
+            probe_hw.hwmon.cpu_temp_c,
             probe_hw.on_battery,
             probe_hw.battery.as_ref().map(|b| b.capacity_pct),
             320.0,
@@ -159,6 +163,9 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             let _ = sched.hot_swap_weights(target, cma.generation);
             dvfs.update(
                 opts.profile,
+                ThermalPolicy::Balanced,
+                None,
+                hw.hwmon.cpu_temp_c,
                 hw.on_battery,
                 hw.battery.as_ref().map(|b| b.capacity_pct),
                 ks.avg_perf,
@@ -225,6 +232,9 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             let mut dvfs = DynamicDvfsController::new(true, true);
             dvfs.update(
                 opts.profile,
+                ThermalPolicy::Balanced,
+                None,
+                probe_hw.hwmon.cpu_temp_c,
                 probe_hw.on_battery,
                 probe_hw.battery.as_ref().map(|b| b.capacity_pct),
                 256.0,
