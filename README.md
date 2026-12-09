@@ -293,6 +293,8 @@ Supports `--markdown`, `--json`, `--rounds`, `--cooldown`, and `--save-weights`.
 
 ### Measured results (ThinkPad · AMD Ryzen 7 PRO 5850U · Linux 7.2 · RAPL pkg)
 
+#### 1. Full Endurance stack vs. Stock Linux (`performance` default)
+
 `sudo wattdog bench --profile endurance --duration 2 --warmup 0 --rounds 1 --markdown`:
 
 | Workload | Stock W | Wattdog W | Energy Δ | Wall Time Δ | EDP Δ | Deep-C Δ | p99 Latency |
@@ -302,6 +304,18 @@ Supports `--markdown`, `--json`, `--rounds`, `--cooldown`, and `--save-weights`.
 | `ipc-pingpong` | 5.54 W | 4.40 W | **-20.6%** | -0.0% | -20.6% | +2.4 pp | 43 → 63 µs |
 | `compute-fixed` | 19.80 W | 8.21 W | **-19.2%** | +94.8% | +57.5% | +1.0 pp | 0 → 0 µs |
 | `mixed-bg+ui` | 6.55 W | 4.39 W | **-32.9%** | -0.0% | -33.0% | -6.2 pp | **355 → 87 µs** |
+
+#### 2. Isolated in-kernel NN only (2-round interleaved, identical hardware knobs on both)
+
+With all Endurance hardware tweaks (`powersave`, `407 MHz` min-freq, `EPP=power`, `boost=off`, `low-power` EC, `teo`, `ABM L3`, `Wi-Fi PS`) already active identically for both Stock EEVDF and Wattdog (`--rounds 2 --duration 3 --warmup 0`):
+
+| Workload | Stock EEVDF | Pure Wattdog NN | Energy Δ | Wall Time Δ | EDP Δ | Deep-C Δ | p99 Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `idle` | 2.90 W | **2.81 W** | **-3.1%** | +0.0% | -3.1% | -7.7 pp | 0 → 0 µs |
+| `interactive-burst` | 3.18 W | **2.65 W** | **-16.7%** | +0.0% | **-16.7%** | **+11.5 pp** | **529 → 452 µs** |
+| `ipc-pingpong` | 3.91 W | **3.08 W** | **-21.1%** | +0.0% | **-21.1%** | **+9.3 pp** | **220 → 81 µs** |
+| `compute-fixed` | 6.90 W | **4.45 W** | **-24.0%** | +17.7% | **-10.6%** | **+6.1 pp** | 0 → 0 µs |
+| `mixed-bg+ui` | 3.71 W | **2.62 W** | **-29.5%** | +0.0% | **-29.5%** | -3.2 pp | **589 → 407 µs** |
 
 ---
 
