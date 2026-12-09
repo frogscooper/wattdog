@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use crate::bpf_intf::{
     wattdog_cpu_stats, wattdog_cpu_topo, wattdog_nn_ctrl, wattdog_nn_weights, wattdog_pid_stats,
-    WATTDOG_LAT_BUCKETS, WATTDOG_MAX_CPUS, WATTDOG_PID_POLICY_EXEMPT, WATTDOG_PID_POLICY_NORMAL,
-    WATTDOG_PID_POLICY_QUARANTINE,
+    WATTDOG_LAT_BUCKETS, WATTDOG_MAX_CPUS, WATTDOG_MAX_LLCS, WATTDOG_PID_POLICY_EXEMPT,
+    WATTDOG_PID_POLICY_NORMAL, WATTDOG_PID_POLICY_QUARANTINE,
 };
 use crate::bpf_skel::{BpfSkel, BpfSkelBuilder};
 use crate::nn::{NnWeights, NN_IN, NN_OUT};
@@ -196,17 +196,30 @@ impl<'obj> WattdogScheduler<'obj> {
             .context("failed to load/verify wattdog BPF program (need CAP_BPF + CAP_SYS_ADMIN / sudo)")?;
 
         // 1. Populate full LLC / SMT / physical core / capacity topology map + efficiency-first
-        //    `pack_order_map` (E-cores & CCD0 first, SMT siblings paired -> P-cores last!).
+        //    `pack_order_map` (E-cores & CCD0 first, SMT siblings paired -> P-cores last!),
+        //    normalizing raw sysfs LLC IDs into contiguous [0..nr_llcs-1] for per-LLC SPREAD_DSQs.
         let topo = detect_cpu_topology(nr_cpus);
         let limited: Vec<_> = topo.iter().take(WATTDOG_MAX_CPUS as usize).collect();
         let min_cap = limited.iter().map(|e| e.capacity).min().unwrap_or(1024);
         let max_cap = limited.iter().map(|e| e.capacity).max().unwrap_or(1024);
         let has_hybrid_cores = u32::from(min_cap + 128 < max_cap);
 
+        let mut distinct_llcs: Vec<i32> = limited.iter().map(|e| e.llc_id).collect();
+        distinct_llcs.sort_unstable();
+        distinct_llcs.dedup();
+        let max_llcs = WATTDOG_MAX_LLCS as usize;
+        let nr_llcs = distinct_llcs.len().clamp(1, max_llcs) as u32;
+        let llc_remap: HashMap<i32, i32> = distinct_llcs
+            .iter()
+            .enumerate()
+            .map(|(i, &raw)| (raw, (i % max_llcs) as i32))
+            .collect();
+
         let mut order: Vec<usize> = (0..limited.len()).collect();
         order.sort_by_key(|&idx| {
             let e = limited[idx];
-            (e.capacity, e.llc_id, e.core_id, e.cpu)
+            let norm_llc = *llc_remap.get(&e.llc_id).unwrap_or(&0);
+            (e.capacity, norm_llc, e.core_id, e.cpu)
         });
         let mut pack_ranks = vec![0u32; limited.len()];
         for (rank, &idx) in order.iter().enumerate() {
@@ -220,9 +233,10 @@ impl<'obj> WattdogScheduler<'obj> {
 
         for (idx, entry) in limited.iter().enumerate() {
             let key = (entry.cpu as u32).to_ne_bytes();
+            let norm_llc = *llc_remap.get(&entry.llc_id).unwrap_or(&0);
             let val = wattdog_cpu_topo {
                 smt_sibling: entry.smt_sibling,
-                llc_id: entry.llc_id,
+                llc_id: norm_llc,
                 core_id: entry.core_id,
                 capacity: entry.capacity,
                 pack_rank: pack_ranks[idx],
@@ -262,6 +276,8 @@ impl<'obj> WattdogScheduler<'obj> {
             generation: 0,
             nr_cpus: nr_cpus as u32,
             has_hybrid_cores,
+            nr_llcs,
+            pad: 0,
         };
         skel.maps
             .nn_ctrl_map

@@ -12,7 +12,8 @@ typedef int64_t s64;
 #endif
 
 #define WATTDOG_MAX_CPUS    128
-#define WATTDOG_NN_IN       16
+#define WATTDOG_MAX_LLCS    16
+#define WATTDOG_NN_IN       18
 #define WATTDOG_NN_HIDDEN   20
 #define WATTDOG_NN_OUT      4
 #define WATTDOG_NN_SCALE    1024
@@ -27,16 +28,16 @@ typedef int64_t s64;
 #define WATTDOG_PID_POLICY_EXEMPT     2
 
 /*
- * Quantized Q10 fixed-point Residual MLP: 16 -> 20 (branchless ReLU) -> 4 + W_skip(16->4)
- * Total parameters: 16*20 + 20 + 20*4 + 4 + 4*16 = 488 s32 weights.
+ * Quantized Q10 fixed-point Residual MLP: 18 -> 20 (branchless ReLU) -> 4 + W_skip(18->4)
+ * Total parameters: 18*20 + 20 + 20*4 + 4 + 4*18 = 536 s32 weights.
  * Value 1024 represents 1.0.
  *
  * Inputs (Q10 [0..1024]):
  *   0: cpu_util        (idle-decayed + in-flight CPU utilization EWMA)
- *   1: runq_pressure   (combined PACK_DSQ + SPREAD_DSQ queue pressure)
+ *   1: runq_pressure   (PACK_DSQ + local-LLC SPREAD_DSQ queue pressure)
  *   2: wake_rate       (per-CPU wakeup frequency EWMA)
  *   3: task_duty       (task burst duty ratio: short burst -> 0, compute -> 1024)
- *   4: recent_lat      (recent wakeup-to-run latency EWMA, 0..4ms -> 0..1024)
+ *   4: recent_lat      (recent non-packed/sync wakeup-to-run latency EWMA, 0..4ms -> 0..1024)
  *   5: active_cpu      (fraction of system CPUs currently active)
  *   6: smt_sib         (1024 if SMT sibling is busy, else 0)
  *   7: sync_wake       (genuine SCX_WAKE_SYNC or high-priority burst hint)
@@ -48,6 +49,8 @@ typedef int64_t s64;
  *  13: cache_hot       (L1/L2 cache hotness on prev_cpu: 1024 if <250us ago -> 0 at >4ms)
  *  14: periodic        (wakeup-interval steadiness: 1024=clockwork periodic timer, 0=aperiodic)
  *  15: core_cap        (normalized hardware core capacity: E-core ~500..700, P-core/homogeneous 1024)
+ *  16: util_vel        (utilization acceleration d(util)/dt: 512=steady, >512=ramping up, <512=cooling)
+ *  17: runq_vel        (runqueue growth velocity d(qlen)/dt: 512=steady, >512=surging, <512=draining)
  *
  * Outputs (Q10):
  *   0: perf_delta      (centered at +512 -> mapped into [perf_min .. perf_max] for scx_bpf_cpuperf_set)
@@ -94,6 +97,8 @@ struct wattdog_nn_ctrl {
     u32 generation;         /* Online CMA-ES generation counter */
     u32 nr_cpus;            /* Online CPU count */
     u32 has_hybrid_cores;   /* 1 if heterogeneous P/E or big.LITTLE capacities detected */
+    u32 nr_llcs;            /* Normalized L3 cache / CCD count [1..WATTDOG_MAX_LLCS] */
+    u32 pad;
 };
 
 /*

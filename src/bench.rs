@@ -99,7 +99,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
 
     if !opts.json {
         println!(
-            "wattdog bench — Stock Linux vs In-Kernel sched_ext Residual NN (16->20->4+skip Q10, 488×3 params | profile={} | nn_only={} | guided_dvfs={})",
+            "wattdog bench — Stock Linux vs In-Kernel sched_ext Residual NN (18->20->4+skip Q10, 536×3 params | profile={} | nn_only={} | guided_dvfs={})",
             opts.profile.label(),
             opts.nn_only,
             opts.guided_dvfs && !opts.nn_only
@@ -798,11 +798,11 @@ pub fn run_silicon_trainer(
     let cpu_cap = profile.active_cpu_cap(nr_cpus, probe.on_battery);
 
     println!(
-        "=== wattdog live silicon trainer (16->20->4+skip Q10, 488×3 params | profile={} | guided_dvfs={guided_dvfs}) ===",
+        "=== wattdog live silicon trainer (18->20->4+skip Q10, 536×3 params | profile={} | guided_dvfs={guided_dvfs}) ===",
         profile.label()
     );
     println!(
-        "Stage 1: fast 148-param output+skip adaptation -> Stage 2: full 488-param refinement"
+        "Stage 1: fast 156-param output+skip adaptation -> Stage 2: full 536-param refinement"
     );
     println!(
         "Calibrating 3 regimes × {gens_per_regime} gen(s) (7 candidates/gen) on RAPL + true Compute EDP + p99...\n"
@@ -957,7 +957,7 @@ pub fn run_silicon_trainer(
 
     bank.save_to(weights_path)?;
     println!(
-        "\nSaved silicon-calibrated 3-regime Residual NN weights (16->20->4+skip Q10) -> {}",
+        "\nSaved silicon-calibrated 3-regime Residual NN weights (18->20->4+skip Q10) -> {}",
         weights_path.display()
     );
     Ok(())

@@ -1430,7 +1430,7 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
         );
     }
 
-    // Bottom: Live In-Kernel Residual Neural Network X-Ray (16 Inputs -> 20 ReLU Hidden -> 4 Outputs + W_skip)
+    // Bottom: Live In-Kernel Residual Neural Network X-Ray (18 Inputs -> 20 ReLU Hidden -> 4 Outputs + W_skip)
     let xray = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
@@ -1461,16 +1461,18 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
             256,
             512,
             1024,
+            512,
+            512,
         ]
     };
 
     let detail = s.active_weights.infer_detailed(feat);
 
-    // 16 Q10 inputs rendered cleanly in 2 compact columns of 8
-    let mut feat_lines = Vec::with_capacity(8);
-    for row_idx in 0..8 {
+    // 18 Q10 inputs rendered cleanly in 2 compact columns of 9
+    let mut feat_lines = Vec::with_capacity(9);
+    for row_idx in 0..9 {
         let a = row_idx;
-        let b = row_idx + 8;
+        let b = row_idx + 9;
         let pa = (feat[a] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
         let pb = (feat[b] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
         feat_lines.push(Line::from(vec![
@@ -1483,9 +1485,9 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
         ]));
     }
     let feat_title = if s.nn_attached {
-        " Live Kernel NN Inputs (16 Q10 + W_skip) "
+        " Live Kernel NN Inputs (18 Q10 + W_skip) "
     } else {
-        " Synthesized Host NN Inputs (16 Q10 + W_skip) "
+        " Synthesized Host NN Inputs (18 Q10 + W_skip) "
     };
     f.render_widget(
         Paragraph::new(feat_lines).block(Block::default().title(feat_title).borders(Borders::ALL)),

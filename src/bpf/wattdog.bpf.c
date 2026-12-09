@@ -17,9 +17,9 @@ char _license[] SEC("license") = "GPL";
 
 UEI_DEFINE(uei);
 
-#define PACK_DSQ      0
-#define SPREAD_DSQ    1
-#define MAX_PACK_SCAN 64
+#define PACK_DSQ        0
+#define SPREAD_DSQ_BASE 1
+#define MAX_PACK_SCAN   64
 
 /* Double-buffered NN weights: userspace writes inactive slot, then flips active_slot */
 struct {
@@ -74,6 +74,8 @@ struct cpu_rt_state {
     u32 cur_task_duty;  /* 0..1024: duty ratio of currently running task */
     u32 tick_stride_cnt;/* Adaptive tick-stride counter for locked-in compute */
     u32 locked_compute; /* 1 when CPU is in steady sustained compute (skips 3/4 ticks) */
+    s32 util_vel;       /* Utilization acceleration EWMA (-1024..+1024) */
+    s32 prev_qlen;      /* Previous observed runqueue length for d(qlen)/dt velocity */
 };
 
 struct {
@@ -237,6 +239,16 @@ static __always_inline s32 get_llc_id(s32 cpu)
     return topo ? topo->llc_id : 0;
 }
 
+static __always_inline u64 spread_dsq_for_cpu(s32 cpu)
+{
+    s32 llc = get_llc_id(cpu);
+    if (llc < 0)
+        llc = 0;
+    if (llc >= WATTDOG_MAX_LLCS)
+        llc = WATTDOG_MAX_LLCS - 1;
+    return (u64)(SPREAD_DSQ_BASE + llc);
+}
+
 static __always_inline s32 get_pack_cpu(u32 rank)
 {
     if (rank >= WATTDOG_MAX_CPUS)
@@ -301,8 +313,10 @@ static __always_inline struct nn_scratch *get_nn_scratch(void)
     return bpf_map_lookup_elem(&nn_scratch_map, &zero);
 }
 
-static __always_inline s64 dot16_q10(const s32 *row, const s32 *x)
+static __always_inline s64 dot18_q10(const s32 *row, const s32 *x)
 {
+    /* Prevent LLVM LICM from hoisting all 18 x[i] loads across bpf_for and spilling ~280B to stack */
+    barrier_var(x);
     s64 acc = 0;
     acc += (s64)row[0]  * (s64)x[0];
     acc += (s64)row[1]  * (s64)x[1];
@@ -320,6 +334,8 @@ static __always_inline s64 dot16_q10(const s32 *row, const s32 *x)
     acc += (s64)row[13] * (s64)x[13];
     acc += (s64)row[14] * (s64)x[14];
     acc += (s64)row[15] * (s64)x[15];
+    acc += (s64)row[16] * (s64)x[16];
+    acc += (s64)row[17] * (s64)x[17];
     return acc;
 }
 
@@ -332,17 +348,17 @@ __noinline int wattdog_nn_infer(u32 slot, struct nn_io *io)
     if (!w)
         return -1;
 
-    /* Direct linear residual skip highway (W_skip: 16 -> 4), zero inner kfunc calls,
+    /* Direct linear residual skip highway (W_skip: 18 -> 4), zero inner kfunc calls,
      * accumulating straight into per-CPU scratchpad (zero stack spills!) */
-    io->out_acc[0] = ((s64)w->b2[0] << WATTDOG_NN_SHIFT) + dot16_q10(w->w_skip[0], io->feat);
-    io->out_acc[1] = ((s64)w->b2[1] << WATTDOG_NN_SHIFT) + dot16_q10(w->w_skip[1], io->feat);
-    io->out_acc[2] = ((s64)w->b2[2] << WATTDOG_NN_SHIFT) + dot16_q10(w->w_skip[2], io->feat);
-    io->out_acc[3] = ((s64)w->b2[3] << WATTDOG_NN_SHIFT) + dot16_q10(w->w_skip[3], io->feat);
+    io->out_acc[0] = ((s64)w->b2[0] << WATTDOG_NN_SHIFT) + dot18_q10(w->w_skip[0], io->feat);
+    io->out_acc[1] = ((s64)w->b2[1] << WATTDOG_NN_SHIFT) + dot18_q10(w->w_skip[1], io->feat);
+    io->out_acc[2] = ((s64)w->b2[2] << WATTDOG_NN_SHIFT) + dot18_q10(w->w_skip[2], io->feat);
+    io->out_acc[3] = ((s64)w->b2[3] << WATTDOG_NN_SHIFT) + dot18_q10(w->w_skip[3], io->feat);
 
     /* Non-linear 20-neuron branchless ReLU hidden layer (ZERO inner bpf_for calls -> ~0.4us!) */
     u32 j;
     bpf_for(j, 0, WATTDOG_NN_HIDDEN) {
-        s64 acc = ((s64)w->b1[j] << WATTDOG_NN_SHIFT) + dot16_q10(w->w1[j], io->feat);
+        s64 acc = ((s64)w->b1[j] << WATTDOG_NN_SHIFT) + dot18_q10(w->w1[j], io->feat);
         s32 h = relu_branchless((s32)(acc >> WATTDOG_NN_SHIFT));
         io->out_acc[0] += (s64)w->w2[0][j] * (s64)h;
         io->out_acc[1] += (s64)w->w2[1][j] * (s64)h;
@@ -358,8 +374,9 @@ __noinline int wattdog_nn_infer(u32 slot, struct nn_io *io)
 }
 
 /*
- * Build the 16 normalized Q10 [0..1024] input features for the in-kernel Residual NN.
+ * Build the 18 normalized Q10 [0..1024] input features for the in-kernel Residual NN.
  * Global (BTF_FUNC_GLOBAL) BPF subprogram -> verified ONCE independently of callers!
+ * Writes each feature directly into `io->feat[i]` as soon as computed to minimize BPF stack!
  */
 __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
 {
@@ -370,7 +387,6 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
         return -1;
 
     s32 cpu = a->cpu;
-    s32 waker_cpu = a->waker_cpu;
     u64 wake_flags = a->wake_flags;
     u64 now = a->now;
     bool in_tick = a->in_tick != 0;
@@ -399,14 +415,32 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
                 util >>= 1;
         }
     }
-    util = clamp_u32(util, 0, 1024);
+    io->feat[0] = (s32)clamp_u32(util, 0, 1024);
 
-    /* f[1]: Combined Dual-DSQ runqueue pressure [0..1024] */
-    s32 qlen = scx_bpf_dsq_nr_queued(PACK_DSQ) + scx_bpf_dsq_nr_queued(SPREAD_DSQ);
-    u32 runq_pressure = qlen > 0 ? clamp_u32((u32)qlen * 128, 0, 1024) : 0;
+    /* f[1]: Combined PACK_DSQ + local-LLC SPREAD_DSQ runqueue pressure [0..1024] */
+    u64 local_spread_dsq = spread_dsq_for_cpu(cpu);
+    s32 qlen = scx_bpf_dsq_nr_queued(PACK_DSQ) + scx_bpf_dsq_nr_queued(local_spread_dsq);
+    io->feat[1] = qlen > 0 ? (s32)clamp_u32((u32)qlen * 128, 0, 1024) : 0;
+
+    /* f[17]: Runqueue growth velocity d(qlen)/dt (512=steady, >512=surging, <512=draining) */
+    s32 dq = qlen - (cst ? cst->prev_qlen : 0);
+    if (cst)
+        cst->prev_qlen = qlen;
+    io->feat[17] = clamp_s32(512 + dq * 128, 0, 1024);
 
     /* f[2]: Per-CPU wakeup frequency EWMA [0..1024] */
-    u32 wake_rate = cst ? cst->ewma_wake_rate : 128;
+    io->feat[2] = (s32)(cst ? cst->ewma_wake_rate : 128);
+
+    /* f[4]: Recent wakeup-to-dispatch latency on this CPU (0..4096us -> 0..1024) */
+    u32 lat_us = cst ? cst->ewma_lat_us : 0;
+    io->feat[4] = (s32)clamp_u32(lat_us >> 2, 0, 1024);
+
+    /* f[16]: Utilization acceleration d(util)/dt (512=steady, >512=ramping up, <512=cooling) */
+    s32 util_vel_raw = cst ? cst->util_vel : 0;
+    io->feat[16] = clamp_s32(512 + util_vel_raw, 0, 1024);
+
+    /* f[6]: SMT sibling already busy? (1024 = packing here avoids waking a C3 core) */
+    io->feat[6] = (sib_st && sib_st->is_busy) ? 1024 : 0;
 
     /* f[3]: Task burst duty ratio & f[11]: sustained multi-ms compute burst stability */
     u32 duty = 512;
@@ -429,20 +463,15 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
         if (r > 512)
             burst_stab = clamp_u32((u32)((r - 512) >> 2), 0, 1024);
     }
-
-    /* f[4]: Recent wakeup-to-dispatch latency on this CPU (0..4096us -> 0..1024) */
-    u32 lat_us = cst ? cst->ewma_lat_us : 0;
-    u32 lat_feat = clamp_u32(lat_us >> 2, 0, 1024);
+    io->feat[3] = (s32)duty;
+    io->feat[11] = (s32)burst_stab;
 
     /* f[5]: Fraction of system CPUs currently active [0..1024] */
     u32 nr = ctrl->nr_cpus > 0 ? ctrl->nr_cpus : 1;
     s64 act = active_cpus_approx;
     if (act < 0)
         act = 0;
-    u32 active_ratio = clamp_u32((u32)(((u64)act << 10) / nr), 0, 1024);
-
-    /* f[6]: SMT sibling already busy? (1024 = packing here avoids waking a C3 core) */
-    u32 sib_busy = (sib_st && sib_st->is_busy) ? 1024 : 0;
+    io->feat[5] = (s32)clamp_u32((u32)(((u64)act << 10) / nr), 0, 1024);
 
     /* f[7]: Latency-sensitive / synchronous wakeup hint (genuine SCX_WAKE_SYNC or high-priority burst;
      * do NOT misclassify normal-priority idle timer daemons as sync so they pack onto Core 0!) */
@@ -450,9 +479,10 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
     if (!is_sync && !in_tick && a->weight > 100 && a->has_tctx &&
         a->ewma_run_ns < 500000ULL && a->ewma_sleep_ns > 1000000ULL)
         is_sync = 768;
+    io->feat[7] = (s32)is_sync;
 
     /* f[8]: Live AC/Battery + Thermal pressure from userspace [0..1024] */
-    u32 pwr_pressure = clamp_u32(ctrl->power_pressure, 0, 1024);
+    io->feat[8] = (s32)clamp_u32(ctrl->power_pressure, 0, 1024);
 
     /* f[9]: Normalized Linux task priority weight */
     u32 w = a->weight;
@@ -462,9 +492,10 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
     } else {
         prio_norm = 512 + clamp_u32(((w - 100) * 512) / 900, 0, 512);
     }
-    prio_norm = clamp_u32(prio_norm, 0, 1024);
+    io->feat[9] = (s32)clamp_u32(prio_norm, 0, 1024);
 
     /* f[10]: Waker-core / IPC cache affinity (1024 = same physical core, 640 = same LLC sync wake) */
+    s32 waker_cpu = a->waker_cpu;
     u32 waker_aff = 0;
     if (!in_tick && waker_cpu >= 0) {
         if (waker_cpu == cpu || waker_cpu == sib)
@@ -472,6 +503,7 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
         else if ((wake_flags & SCX_WAKE_SYNC) && get_llc_id(waker_cpu) == get_llc_id(cpu))
             waker_aff = 640;
     }
+    io->feat[10] = (s32)waker_aff;
 
     /* f[12]: Process-group active concurrency (0=single thread, 1024=5+ parallel sibling threads!) */
     u32 tgid_par = 0;
@@ -479,6 +511,7 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
     s32 *tcnt = bpf_map_lookup_elem(&tgid_active_map, &tgid_key);
     if (tcnt && *tcnt > 1)
         tgid_par = clamp_u32((u32)(*tcnt - 1) * 256, 0, 1024);
+    io->feat[12] = (s32)tgid_par;
 
     /* f[13]: L1/L2 cache hotness on prev_cpu (1024 if ran <250us ago -> 0 at >4.3ms) */
     u32 cache_hot = 0;
@@ -489,6 +522,7 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
         else if (dt_us < 4346)
             cache_hot = clamp_u32((u32)(1024 - ((dt_us - 250) >> 2)), 0, 1024);
     }
+    io->feat[13] = (s32)cache_hot;
 
     /* f[14]: Wakeup-interval periodicity (1024=steady clockwork timer, 0=aperiodic/bursty) */
     u32 periodic = 0;
@@ -499,27 +533,11 @@ __noinline int wattdog_build_features(struct feat_args *a, struct nn_io *io)
         if (jitter_q10 < 1024)
             periodic = (u32)(1024 - jitter_q10);
     }
+    io->feat[14] = (s32)periodic;
 
     /* f[15]: Hardware core capacity (E-core/LITTLE ~400..700, P-core/homogeneous 1024) */
     struct wattdog_cpu_topo *cur_topo = get_cpu_topo(cpu);
-    u32 core_cap = cur_topo ? clamp_u32(cur_topo->capacity, 1, 1024) : 1024;
-
-    io->feat[0] = (s32)util;
-    io->feat[1] = (s32)runq_pressure;
-    io->feat[2] = (s32)wake_rate;
-    io->feat[3] = (s32)duty;
-    io->feat[4] = (s32)lat_feat;
-    io->feat[5] = (s32)active_ratio;
-    io->feat[6] = (s32)sib_busy;
-    io->feat[7] = (s32)is_sync;
-    io->feat[8] = (s32)pwr_pressure;
-    io->feat[9] = (s32)prio_norm;
-    io->feat[10] = (s32)waker_aff;
-    io->feat[11] = (s32)burst_stab;
-    io->feat[12] = (s32)tgid_par;
-    io->feat[13] = (s32)cache_hot;
-    io->feat[14] = (s32)periodic;
-    io->feat[15] = (s32)core_cap;
+    io->feat[15] = (s32)(cur_topo ? clamp_u32(cur_topo->capacity, 1, 1024) : 1024);
     return 0;
 }
 
@@ -907,7 +925,8 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
     u32 periodic_feat = 0;
 
     if (ctrl && ctrl->nn_enabled) {
-        s32 qlen = scx_bpf_dsq_nr_queued(PACK_DSQ) + scx_bpf_dsq_nr_queued(SPREAD_DSQ);
+        u64 local_spread_dsq = spread_dsq_for_cpu(prev_cpu);
+        s32 qlen = scx_bpf_dsq_nr_queued(PACK_DSQ) + scx_bpf_dsq_nr_queued(local_spread_dsq);
         bool lat_calm = !prev_st || ctrl->lat_guard_ns == 0 ||
             prev_st->ewma_lat_us < ((ctrl->lat_guard_ns >> 10) >> 1);
         s64 cur_act_s = active_cpus_approx;
@@ -1018,6 +1037,12 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
                     st->ipc_colocated++;
                     st->parked_saves++;
                 }
+            }
+            /* Crisp sync IPC cpuperf floor so synchronous IPC isn't sluggish under Endurance pmin */
+            if (ipc_placed) {
+                u32 ipc_perf = (ctrl->perf_min + ctrl->perf_max) >> 1;
+                if (perf_target < ipc_perf)
+                    perf_target = ipc_perf;
             }
         }
 
@@ -1148,15 +1173,17 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
     if (tctx)
         tctx->enqueued_ns = now;
 
+    s32 task_cpu = scx_bpf_task_cpu(p);
+    u64 local_spread_dsq = spread_dsq_for_cpu(task_cpu);
+
     /* Zero-Migration Local Compute Continuation:
      * When a non-packed, non-quarantined compute thread simply exhausted its slice on
      * its own clean physical core (`!(enq_flags & SCX_ENQ_WAKEUP)`) and no other tasks
-     * are waiting in SPREAD_DSQ, keep it on SCX_DSQ_LOCAL (zero migration, zero global
-     * lock, zero cold C3 core wakes, 100% L1/L2 cache hit!). */
+     * are waiting in its LLC's SPREAD_DSQ, keep it on SCX_DSQ_LOCAL (zero migration,
+     * zero global lock, zero cold C3 core wakes, 100% L1/L2 cache hit!). */
     if (!(enq_flags & SCX_ENQ_WAKEUP) && tctx && !tctx->last_packed && !tctx->last_quarantined &&
-        scx_bpf_dsq_nr_queued(SPREAD_DSQ) == 0) {
-        s32 cur_cpu = scx_bpf_task_cpu(p);
-        s32 sib = get_smt_sibling(cur_cpu);
+        scx_bpf_dsq_nr_queued(local_spread_dsq) == 0) {
+        s32 sib = get_smt_sibling(task_cpu);
         struct cpu_rt_state *sib_st = get_cpu_state(sib);
         if (!sib_st || !sib_st->is_busy) {
             scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, enq_flags);
@@ -1189,12 +1216,12 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
         (tctx->last_packed && !tctx->sync_wake && p->scx.weight <= 100 &&
          tctx->ewma_run_ns < 2000000ULL)
     );
-    u64 target_dsq = force_pack_dsq ? PACK_DSQ : SPREAD_DSQ;
+    u64 target_dsq = force_pack_dsq ? PACK_DSQ : local_spread_dsq;
     scx_bpf_dsq_insert_vtime(p, target_dsq, slice_ns, vtime, enq_flags);
 
-    /* If a sustained spread/compute task enters SPREAD_DSQ while a physical core is idle,
+    /* If a sustained spread/compute task enters its LLC SPREAD_DSQ while a physical core is idle,
      * wake that idle core immediately (never wake sleeping C3 cores for packed/interactive bursts). */
-    if (target_dsq == SPREAD_DSQ && !is_interactive && tctx &&
+    if (target_dsq == local_spread_dsq && !is_interactive && tctx &&
         !tctx->last_packed && !tctx->last_quarantined && ctrl && ctrl->nn_enabled) {
         s32 idle_c = scx_bpf_pick_idle_cpu(p->cpus_ptr, SCX_PICK_IDLE_CORE);
         if (idle_c >= 0)
@@ -1203,11 +1230,10 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
 
     /* Targeted preempt kick when an urgent interactive task waits behind heavy compute */
     if (ctrl && ctrl->nn_enabled && (is_interactive || p->scx.weight > 150)) {
-        s32 qlen = scx_bpf_dsq_nr_queued(SPREAD_DSQ);
-        s32 prev_cpu = scx_bpf_task_cpu(p);
-        struct cpu_rt_state *cst = get_cpu_state(prev_cpu);
+        s32 qlen = scx_bpf_dsq_nr_queued(local_spread_dsq);
+        struct cpu_rt_state *cst = get_cpu_state(task_cpu);
         if (qlen >= 1 && qlen <= 4 && cst && cst->is_busy && cst->cur_task_duty > 768) {
-            scx_bpf_kick_cpu(prev_cpu, SCX_KICK_PREEMPT);
+            scx_bpf_kick_cpu(task_cpu, SCX_KICK_PREEMPT);
             struct wattdog_cpu_stats *st = get_cpu_stats();
             if (st)
                 st->preempt_kicks++;
@@ -1217,11 +1243,27 @@ void BPF_STRUCT_OPS(wattdog_enqueue, struct task_struct *p, u64 enq_flags)
 
 void BPF_STRUCT_OPS(wattdog_dispatch, s32 cpu, struct task_struct *prev)
 {
-    /* 1. Any CPU immediately services SPREAD_DSQ (peak parallel compute & crisp UI) */
-    if (scx_bpf_dsq_move_to_local(SPREAD_DSQ, 0))
+    /* 1. Service this CPU's local LLC SPREAD_DSQ first (zero cross-CCD/NUMA bounce!) */
+    u64 local_spread = spread_dsq_for_cpu(cpu);
+    if (scx_bpf_dsq_move_to_local(local_spread, 0))
         return;
 
-    /* 2. Only CPUs inside the NN's live efficiency-ranked cluster pull from PACK_DSQ,
+    /* 2. Multi-LLC/Multi-CCD work stealing: if a sibling LLC has >=2 queued spread tasks,
+     *    steal one to maintain full parallel throughput across sockets/CCDs. */
+    struct wattdog_nn_ctrl *ctrl = get_ctrl();
+    if (ctrl && ctrl->nr_llcs > 1) {
+        u32 nr_llcs = ctrl->nr_llcs > WATTDOG_MAX_LLCS ? WATTDOG_MAX_LLCS : ctrl->nr_llcs;
+        u32 llc;
+        bpf_for(llc, 0, nr_llcs) {
+            u64 dsq = SPREAD_DSQ_BASE + (u64)llc;
+            if (dsq == local_spread)
+                continue;
+            if (scx_bpf_dsq_nr_queued(dsq) >= 2 && scx_bpf_dsq_move_to_local(dsq, 0))
+                return;
+        }
+    }
+
+    /* 3. Only CPUs inside the NN's live efficiency-ranked cluster pull from PACK_DSQ,
      *    keeping sleeping upper C3/P-cores undisturbed (with >=6 spillover safety guard). */
     u32 cap = live_cluster_cap;
     if (cap < 2)
@@ -1280,9 +1322,18 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
         }
         cst->run_start_ns = now;
         cst->cur_task_duty = task_duty;
-        /* Only feed non-quarantined tasks into the latency guardrail EWMA so intentionally
-         * queued background pollers on Core 0 never cause false guardrail trips! */
-        if (!tctx || !tctx->last_quarantined) {
+        /* Only feed latency-sensitive foreground tasks (sync wakeups, high-prio tasks, crisp UI
+         * bursts, and short non-packed bursts) into the latency guardrail EWMA. Intentionally
+         * packed/quarantined background pollers in PACK_DSQ and sustained multi-ms compute
+         * threads sharing 22ms throughput slices must never cause false guardrail trips! */
+        bool track_lat = !tctx || (
+            !tctx->last_quarantined &&
+            (tctx->sync_wake || p->scx.weight > 100 ||
+             (!tctx->last_packed && tctx->ewma_run_ns < 2000000ULL) ||
+             (tctx->ewma_run_ns > 0 && tctx->ewma_run_ns < 450000ULL &&
+              tctx->ewma_sleep_ns >= 2500000ULL))
+        );
+        if (track_lat) {
             u32 lat_us = (u32)(lat_ns >> 10);
             if (lat_us > 65535)
                 lat_us = 65535;
@@ -1372,6 +1423,9 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
         if (total_ns < run_ns)
             total_ns = run_ns + 1;
         u32 inst_util = clamp_u32((u32)((run_ns << 10) / total_ns), 0, 1024);
+        /* Update utilization velocity d(util)/dt BEFORE smoothing ewma_util */
+        s32 dv = (s32)inst_util - (s32)cst->ewma_util;
+        cst->util_vel = (cst->util_vel * 3 + dv) >> 2;
         cst->ewma_util = (cst->ewma_util * 7 + inst_util) >> 3;
         cst->last_stop_ns = now;
     }
@@ -1387,7 +1441,7 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
      * immediately drop cpuperf to perf_min so voltage falls BEFORE entering C-state
      * (massive win under --guided-dvfs / schedutil!). */
     if (!runnable && ctrl && ctrl->nn_enabled &&
-        scx_bpf_dsq_nr_queued(SPREAD_DSQ) == 0 &&
+        scx_bpf_dsq_nr_queued(spread_dsq_for_cpu(cpu)) == 0 &&
         scx_bpf_dsq_nr_queued(PACK_DSQ) == 0) {
         u32 pmin = clamp_u32(ctrl->perf_min, 64, SCX_CPUPERF_ONE);
         if (bpf_ksym_exists(scx_bpf_cpuperf_set))
@@ -1403,9 +1457,9 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
 }
 
 /*
- * Periodic tick hook: re-runs the 16->20->4+skip in-kernel Residual MLP for sustained
+ * Periodic tick hook: re-runs the 18->20->4+skip in-kernel Residual MLP for sustained
  * CPU-bound tasks, with Adaptive Tick-Stride Bypass (skips 3/4 redundant ticks once
- * locked into steady compute with empty SPREAD_DSQ, clean sibling, and calm latency).
+ * locked into steady compute with empty local LLC SPREAD_DSQ, clean sibling, and calm latency).
  */
 void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
 {
@@ -1416,7 +1470,7 @@ void BPF_STRUCT_OPS(wattdog_tick, struct task_struct *p)
     s32 cpu = scx_bpf_task_cpu(p);
     struct cpu_rt_state *cur_cst = get_cpu_state(cpu);
     struct wattdog_cpu_stats *st = get_cpu_stats();
-    s32 spread_q = scx_bpf_dsq_nr_queued(SPREAD_DSQ);
+    s32 spread_q = scx_bpf_dsq_nr_queued(spread_dsq_for_cpu(cpu));
 
     /* Adaptive Tick-Stride Bypass: cut heavy-compute tick inference overhead by ~75% */
     if (cur_cst && cur_cst->locked_compute && spread_q == 0) {
@@ -1507,7 +1561,13 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(wattdog_init)
     s32 err = scx_bpf_create_dsq(PACK_DSQ, -1);
     if (err)
         return err;
-    return scx_bpf_create_dsq(SPREAD_DSQ, -1);
+    u32 i;
+    bpf_for(i, 0, WATTDOG_MAX_LLCS) {
+        err = scx_bpf_create_dsq(SPREAD_DSQ_BASE + (u64)i, -1);
+        if (err)
+            return err;
+    }
+    return 0;
 }
 
 void BPF_STRUCT_OPS(wattdog_exit, struct scx_exit_info *ei)
