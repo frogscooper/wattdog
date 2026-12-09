@@ -58,9 +58,11 @@ pub struct KernelStatsDelta {
     pub spread: u64,
     pub parked_saves: u64,
     pub quarantined: u64,
+    pub ipc_colocated: u64,
     pub nn_inferences: u64,
     pub avg_perf: f64,
     pub avg_slice_ms: f64,
+    pub avg_cluster_cap: f64,
     pub lat_guard_trips: u64,
     pub preempt_kicks: u64,
     pub wakeups: u64,
@@ -135,11 +137,14 @@ struct AggregatedCpuStats {
     spread: u64,
     parked_saves: u64,
     quarantined: u64,
+    ipc_colocated: u64,
     nn_inferences: u64,
     perf_sum: u64,
     perf_samples: u64,
     slice_sum_ns: u64,
     slice_samples: u64,
+    cluster_sum: u64,
+    cluster_samples: u64,
     lat_guard_trips: u64,
     preempt_kicks: u64,
     wakeups: u64,
@@ -169,7 +174,13 @@ impl<'obj> WattdogScheduler<'obj> {
         initial_weights: &NnWeights,
         cfg: &SchedulerConfig,
     ) -> Result<Self> {
-        libbpf_rs::set_print(None);
+        if std::env::var_os("WATTDOG_BPF_DEBUG").is_some() {
+            libbpf_rs::set_print(Some((libbpf_rs::PrintLevel::Debug, |_lvl, msg| {
+                eprint!("{msg}");
+            })));
+        } else {
+            libbpf_rs::set_print(None);
+        }
 
         let builder = BpfSkelBuilder::default();
         let mut open_skel = scx_ops_open!(builder, open_object, wattdog_ops, None)
@@ -380,11 +391,14 @@ impl<'obj> WattdogScheduler<'obj> {
         let spread = cur.spread.saturating_sub(prev.spread);
         let parked_saves = cur.parked_saves.saturating_sub(prev.parked_saves);
         let quarantined = cur.quarantined.saturating_sub(prev.quarantined);
+        let ipc_colocated = cur.ipc_colocated.saturating_sub(prev.ipc_colocated);
         let nn_inferences = cur.nn_inferences.saturating_sub(prev.nn_inferences);
         let perf_sum = cur.perf_sum.saturating_sub(prev.perf_sum);
         let perf_samples = cur.perf_samples.saturating_sub(prev.perf_samples);
         let slice_sum_ns = cur.slice_sum_ns.saturating_sub(prev.slice_sum_ns);
         let slice_samples = cur.slice_samples.saturating_sub(prev.slice_samples);
+        let cluster_sum = cur.cluster_sum.saturating_sub(prev.cluster_sum);
+        let cluster_samples = cur.cluster_samples.saturating_sub(prev.cluster_samples);
         let lat_guard_trips = cur.lat_guard_trips.saturating_sub(prev.lat_guard_trips);
         let preempt_kicks = cur.preempt_kicks.saturating_sub(prev.preempt_kicks);
         let wakeups = cur.wakeups.saturating_sub(prev.wakeups);
@@ -403,6 +417,11 @@ impl<'obj> WattdogScheduler<'obj> {
             (slice_sum_ns as f64 / slice_samples as f64) / 1_000_000.0
         } else {
             0.0
+        };
+        let avg_cluster_cap = if cluster_samples > 0 {
+            cluster_sum as f64 / cluster_samples as f64
+        } else {
+            self.nr_cpus as f64
         };
         let ps_total = packed + spread;
         let pack_ratio_pct = if ps_total > 0 {
@@ -447,9 +466,11 @@ impl<'obj> WattdogScheduler<'obj> {
             spread,
             parked_saves,
             quarantined,
+            ipc_colocated,
             nn_inferences,
             avg_perf,
             avg_slice_ms,
+            avg_cluster_cap,
             lat_guard_trips,
             preempt_kicks,
             wakeups,
@@ -566,11 +587,14 @@ impl<'obj> WattdogScheduler<'obj> {
                 agg.spread += st.spread;
                 agg.parked_saves += st.parked_saves;
                 agg.quarantined += st.quarantined;
+                agg.ipc_colocated += st.ipc_colocated;
                 agg.nn_inferences += st.nn_inferences;
                 agg.perf_sum += st.perf_sum;
                 agg.perf_samples += st.perf_samples;
                 agg.slice_sum_ns += st.slice_sum_ns;
                 agg.slice_samples += st.slice_samples;
+                agg.cluster_sum += st.cluster_sum;
+                agg.cluster_samples += st.cluster_samples;
                 agg.lat_guard_trips += st.lat_guard_trips;
                 agg.preempt_kicks += st.preempt_kicks;
                 agg.wakeups += st.wakeups;

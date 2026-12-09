@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::battery::{print_battery_report, set_battery_limit};
-use crate::bench::{run_benchmark, BenchOptions};
+use crate::bench::{run_benchmark, run_silicon_trainer, BenchOptions};
 use crate::config::{default_config_path, AppPolicySync, ThermalPolicy, WattdogConfig};
 use crate::dvfs::DynamicDvfsController;
 use crate::install::{install_wattdog, uninstall_wattdog};
@@ -165,6 +165,13 @@ enum Commands {
         start: Option<u32>,
     },
 
+    /// Live silicon auto-calibrator: evolves all 3 NN regimes directly on your CPU's RAPL + p99
+    Train {
+        /// CMA-ES generations per workload regime (7 candidates/gen)
+        #[arg(long, default_value_t = 2)]
+        gens: u32,
+    },
+
     /// Inspect NN weights (saved or prior) across canonical workload regimes (no root needed)
     Inspect,
 
@@ -223,6 +230,10 @@ enum Commands {
         /// Save warmup-trained weights to --weights path
         #[arg(long)]
         save_weights: bool,
+
+        /// Disable DynamicDvfsController during bench for a 100% pure in-kernel NN apples-to-apples comparison (zero sysfs changes)
+        #[arg(long)]
+        nn_only: bool,
 
         /// Print GitHub-flavored Markdown table
         #[arg(long)]
@@ -712,10 +723,23 @@ fn main() -> Result<()> {
             print_battery_report()
         }
 
+        Commands::Train { gens } => {
+            let (initial_bank, _) = load_or_prior_bank(&weights_path);
+            run_silicon_trainer(
+                profile,
+                cli.lat_budget_us,
+                guided_dvfs,
+                gens,
+                initial_bank,
+                &weights_path,
+            )
+        }
+
         Commands::Inspect => {
             let (bank, meta) = load_or_prior_bank(&weights_path);
             let weights = &bank[0];
             let (pmin, pmax, lg, smin, smax) = profile.bounds(cli.lat_budget_us);
+            let nr_cpus = TelemetryReader::new().nr_cpus() as u32;
 
             println!(
                 "=== wattdog Q10 neural network inspector ({NN_IN} -> {NN_HIDDEN} ReLU -> {NN_OUT}, {NN_PARAM_COUNT} params × 3 regimes) ==="
@@ -735,10 +759,10 @@ fn main() -> Result<()> {
                 smax as f64 / 1000.0
             );
             println!(
-                "{:<22} | {:>9} | {:>14} | {:>8} | {}",
-                "Scenario", "cpuperf", "Routing", "Slice", "Top Active Hidden Units"
+                "{:<22} | {:>9} | {:>14} | {:>7} | {:>8} | {}",
+                "Scenario", "cpuperf", "Routing", "Slice", "Cluster", "Top Active Hidden Units"
             );
-            println!("{}", "-".repeat(100));
+            println!("{}", "-".repeat(110));
 
             for (name, _desc, feat) in canonical_scenarios() {
                 let det = weights.infer_detailed(feat);
@@ -752,6 +776,12 @@ fn main() -> Result<()> {
                 };
                 let raw_slice = (det.out[2] + 512).clamp(0, 1024) as u64;
                 let slice_ms = (smin + (((smax - smin) * raw_slice) >> 10)) as f64 / 1000.0;
+                let raw_cl = (det.out[3] + 512).clamp(0, 1024) as u32;
+                let mut cl_cpus = 2 + ((raw_cl * nr_cpus.saturating_sub(2) + 512) >> 10);
+                if cl_cpus % 2 == 1 && cl_cpus < nr_cpus {
+                    cl_cpus += 1;
+                }
+                cl_cpus = cl_cpus.clamp(2, nr_cpus.max(2));
 
                 let mut active: Vec<(usize, i32)> = det
                     .hidden
@@ -769,8 +799,8 @@ fn main() -> Result<()> {
                     .join(", ");
 
                 println!(
-                    "{:<22} | {:>4}/1024 | {:>14} | {:>6.1}ms | {}",
-                    name, perf, routing, slice_ms, top_str
+                    "{:<22} | {:>4}/1024 | {:>14} | {:>5.1}ms | {:>2}/{:<2}CPU | {}",
+                    name, perf, routing, slice_ms, cl_cpus, nr_cpus, top_str
                 );
             }
             Ok(())
@@ -895,6 +925,7 @@ fn main() -> Result<()> {
             rounds,
             cooldown,
             save_weights,
+            nn_only,
             markdown,
             json,
         } => {
@@ -911,6 +942,8 @@ fn main() -> Result<()> {
                 cooldown_secs: cooldown,
                 lat_budget_us: cli.lat_budget_us,
                 profile,
+                guided_dvfs,
+                nn_only,
                 initial_weights: bank[0].clone(),
                 save_weights_path: save_path,
                 markdown,
@@ -1207,27 +1240,21 @@ fn run_headless_scheduler(
             .projected_hours
             .map(|h| format!("~{h:4.1}h"))
             .unwrap_or_else(|| "  n/a".into());
-        let boost_s = dvfs
-            .status
-            .boost_on
-            .map(|b| if b { "ON " } else { "OFF" })
-            .unwrap_or("n/a");
         let sys_s = hw
             .system_watts
             .map(|sw| format!(" sys={sw:4.1}W"))
             .unwrap_or_default();
         println!(
-            "[{:<10}] gen={:<2} cpu={:4.2}W{sys_s} ({}) ΔW={:+5.2} deepC={:4.1}% pack={:4.1}% park={:<4} quar={:<4} boost={} p99={:4.0}µs",
+            "[{:<10}] gen={:<2} cpu={:4.2}W{sys_s} ({}) deepC={:4.1}% cl={:4.1} pack={:4.1}% ipc={:<4} quar={:<4} p99={:4.0}µs",
             bank.active_regime.label(),
             bank.active().generation,
             watts,
             hrs_s,
-            bank.active().last_residual_w,
             hw.deepest_cstate_pct,
+            ks.avg_cluster_cap,
             ks.pack_ratio_pct,
-            ks.parked_saves,
+            ks.ipc_colocated,
             ks.quarantined,
-            boost_s,
             ks.p99_lat_us,
         );
     }

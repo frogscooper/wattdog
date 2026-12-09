@@ -1443,7 +1443,20 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
         let pp = s
             .profile
             .power_pressure(s.hw.on_battery, s.hw.hwmon.cpu_temp_c) as i32;
-        [u.clamp(0, 1024), 0, 192, u.clamp(0, 1024), 32, u.clamp(0, 1024), 0, 0, pp, 512]
+        [
+            u.clamp(0, 1024),
+            0,
+            192,
+            u.clamp(0, 1024),
+            32,
+            u.clamp(0, 1024),
+            0,
+            0,
+            pp,
+            512,
+            0,
+            0,
+        ]
     };
 
     let detail = s.active_weights.infer_detailed(feat);
@@ -1456,25 +1469,25 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
                 format!("{:<11}", FEATURE_NAMES[i]),
                 Style::default().fg(Color::Cyan),
             ),
-            Span::styled(bar_str(pct, 16), Style::default().fg(Color::Yellow)),
+            Span::styled(bar_str(pct, 14), Style::default().fg(Color::Yellow)),
             Span::raw(format!(" {:4}/1024", feat[i])),
         ]));
     }
     let feat_title = if s.nn_attached {
-        " Live Kernel NN Inputs (Q10) "
+        " Live Kernel NN Inputs (12 Q10) "
     } else {
-        " Synthesized Host NN Inputs (Diagnostic) "
+        " Synthesized Host NN Inputs (12 Q10) "
     };
     f.render_widget(
         Paragraph::new(feat_lines).block(Block::default().title(feat_title).borders(Borders::ALL)),
         xray[0],
     );
 
-    // Hidden layer (16 ReLU neurons in 2 columns) + 3 outputs
+    // Hidden layer (20 ReLU neurons in 2 columns) + 4 outputs
     let mut hid_lines = Vec::new();
-    for row_idx in 0..8 {
+    for row_idx in 0..10 {
         let a = row_idx;
-        let b = row_idx + 8;
+        let b = row_idx + 10;
         let va = detail.hidden[a];
         let vb = detail.hidden[b];
         let pa = (va as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
@@ -1491,18 +1504,21 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
         };
         hid_lines.push(Line::from(vec![
             Span::styled(format!("{:<10} ", HIDDEN_NAMES[a]), Style::default().fg(ca)),
-            Span::styled(bar_str(pa, 7), Style::default().fg(ca)),
-            Span::raw(format!(" {:4}  │  ", va)),
+            Span::styled(bar_str(pa, 6), Style::default().fg(ca)),
+            Span::raw(format!(" {:4} │ ", va)),
             Span::styled(format!("{:<10} ", HIDDEN_NAMES[b]), Style::default().fg(cb)),
-            Span::styled(bar_str(pb, 7), Style::default().fg(cb)),
+            Span::styled(bar_str(pb, 6), Style::default().fg(cb)),
             Span::raw(format!(" {:4}", vb)),
         ]));
     }
     let (pmin, pmax, _, smin, smax) = s.profile.bounds(s.lat_budget_us);
+    let nr_cpus = s.topology.len().max(2) as u32;
     let raw_perf = (detail.out[0] + 512).clamp(0, 1024) as u32;
     let mapped_perf = pmin + ((raw_perf * (pmax - pmin)) >> 10);
     let raw_slice = (detail.out[2] + 512).clamp(0, 1024) as u64;
     let mapped_slice_ms = (smin + (((smax - smin) * raw_slice) >> 10)) as f64 / 1000.0;
+    let raw_cl = (detail.out[3] + 512).clamp(0, 1024) as u32;
+    let cl_cpus = (2 + ((raw_cl * nr_cpus.saturating_sub(2) + 512) >> 10)).clamp(2, nr_cpus);
     let route_str = if detail.out[1] > 0 { "PACK" } else { "SPREAD" };
 
     hid_lines.push(Line::from(vec![
@@ -1513,11 +1529,11 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("perf={mapped_perf}/1024  "),
+            format!("perf={mapped_perf} "),
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("route={route_str}({:+})  ", detail.out[1]),
+            format!("{route_str}({:+}) ", detail.out[1]),
             Style::default()
                 .fg(if detail.out[1] > 0 {
                     Color::LightGreen
@@ -1527,7 +1543,7 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("slice={mapped_slice_ms:.2}ms"),
+            format!("sl={mapped_slice_ms:.1}ms cl={cl_cpus}/{nr_cpus}"),
             Style::default().fg(Color::White),
         ),
     ]));
@@ -1535,7 +1551,7 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
     f.render_widget(
         Paragraph::new(hid_lines).block(
             Block::default()
-                .title(" Neural Brain X-Ray: 16 ReLU Hidden Neurons -> 3 Outputs ")
+                .title(" Neural Brain X-Ray: 20 ReLU Hidden Neurons -> 4 Outputs ")
                 .borders(Borders::ALL),
         ),
         xray[1],

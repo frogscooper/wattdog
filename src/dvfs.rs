@@ -67,6 +67,7 @@ impl DynamicDvfsController {
     ///   `amd_pstate=guided` / `intel_pstate=passive` + `schedutil` (cleanly restored on drop).
     /// - `auto_hz`: automatically downshift >60Hz laptop panels to 60Hz when on battery
     ///   (clean no-op on 60Hz-only displays; vendor/compositor agnostic).
+    #[allow(dead_code)]
     pub fn new(enabled: bool, restore_on_drop: bool) -> Self {
         Self::with_options(enabled, restore_on_drop, false, true)
     }
@@ -268,8 +269,8 @@ impl DynamicDvfsController {
         };
 
         let low_battery_reserve = on_battery && battery_pct.map(|p| p <= 25).unwrap_or(false);
-        let high_demand = nn_avg_perf > 760.0 || c0_active_pct > 55.0 || guard_trips > 0;
-        let med_demand = nn_avg_perf > 420.0 || c0_active_pct > 25.0;
+        let high_demand = nn_avg_perf > 540.0 || c0_active_pct > 45.0 || guard_trips > 0;
+        let med_demand = nn_avg_perf > 380.0 || c0_active_pct > 25.0;
 
         if high_demand {
             self.calm_streak = 0;
@@ -277,7 +278,7 @@ impl DynamicDvfsController {
             self.calm_streak = self.calm_streak.saturating_add(1);
         }
 
-        let sustained_calm = self.calm_streak >= 3;
+        let sustained_calm = self.calm_streak >= 2;
 
         let (desired_epp, mut desired_boost, mut desired_platform, desired_abm, desired_dpm) =
             match effective {
@@ -287,7 +288,7 @@ impl DynamicDvfsController {
                     } else {
                         "power"
                     };
-                    let boost = !low_battery_reserve && guard_trips > 2;
+                    let boost = !low_battery_reserve && (guard_trips > 2 || (high_demand && c0_active_pct > 45.0));
                     let abm = if low_battery_reserve { 4u8 } else { 3u8 };
                     (epp, boost, "low-power", Some(abm), "battery")
                 }
@@ -322,14 +323,75 @@ impl DynamicDvfsController {
                     } else if sustained_calm {
                         false
                     } else {
-                        self.last_boost.unwrap_or(true)
+                        self.last_boost.unwrap_or(false)
                     };
-                    (epp, boost, "balanced", Some(1u8), "balanced")
+                    let plat = if on_battery && !high_demand {
+                        "low-power"
+                    } else {
+                        "balanced"
+                    };
+                    let dpm = if on_battery && !high_demand {
+                        "battery"
+                    } else {
+                        "balanced"
+                    };
+                    (epp, boost, plat, Some(1u8), dpm)
                 }
                 PowerProfile::Performance => {
                     ("performance", true, "performance", Some(0u8), "performance")
                 }
             };
+
+        // Neural Closed-Loop V²·f Efficiency-Knee Frequency Ceiling (vendor-agnostic, derived
+        // from hw_min_khz..hw_max_khz + live in-kernel NN demand):
+        // - Idle/light/mixed NN demand: hold low-voltage cruise band (~48-55% of hw_max) so
+        //   firmware never spikes to 4.5GHz/1.4V for sub-ms background/timer wakeups.
+        // - Sustained compute NN demand: unlock the ~72-76% V²·f efficiency knee where every
+        //   modern CPU delivers peak work-per-Joule AND beats stock EDP!
+        // - Performance profile or ThermalPolicy::Performance: 100% uncapped turbo.
+        let nn_vf_cap_khz = if effective == PowerProfile::Performance
+            || thermal_policy == ThermalPolicy::Performance
+            || self.hw_max_khz <= self.hw_min_khz
+        {
+            None
+        } else {
+            let pct = match effective {
+                PowerProfile::Endurance => {
+                    if high_demand {
+                        0.70
+                    } else {
+                        0.46
+                    }
+                }
+                PowerProfile::Eco => {
+                    if high_demand {
+                        0.74
+                    } else if med_demand {
+                        0.60
+                    } else {
+                        0.50
+                    }
+                }
+                PowerProfile::Balanced | PowerProfile::Auto => {
+                    if high_demand {
+                        0.76
+                    } else if med_demand {
+                        0.66
+                    } else {
+                        0.52
+                    }
+                }
+                PowerProfile::Performance => 1.0,
+            };
+            let raw = (self.hw_max_khz as f64 * pct).round() as u64;
+            let quantized = ((raw / 100_000) * 100_000)
+                .clamp(self.hw_min_khz.max(1_200_000).min(self.hw_max_khz), self.hw_max_khz);
+            if quantized < self.hw_max_khz {
+                Some(quantized)
+            } else {
+                None
+            }
+        };
 
         // Apply independent Thermal / Fan Policy mode:
         // - Silent: low-power/quiet EC fan curve + proportional scaling_max_freq trim near target °C
@@ -359,7 +421,13 @@ impl DynamicDvfsController {
             }
         };
 
-        let target_max_khz = thermal_cap_khz.unwrap_or(self.hw_max_khz);
+        let combined_cap_khz = match (nn_vf_cap_khz, thermal_cap_khz) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let target_max_khz = combined_cap_khz.unwrap_or(self.hw_max_khz);
         if self.last_max_khz != Some(target_max_khz) {
             if self.apply_max_freq_khz(target_max_khz) {
                 self.last_max_khz = Some(target_max_khz);
@@ -393,7 +461,9 @@ impl DynamicDvfsController {
             }
         }
         let desired_gpu_lvl = if effective == PowerProfile::Endurance
-            || (effective == PowerProfile::Eco && sustained_calm)
+            || (effective != PowerProfile::Performance
+                && (effective == PowerProfile::Eco || on_battery)
+                && sustained_calm)
         {
             "low"
         } else {

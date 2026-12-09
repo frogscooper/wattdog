@@ -47,7 +47,11 @@ pub struct KernelBenchSummary {
     pub dispatches: u64,
     pub avg_perf: f64,
     pub avg_slice_ms: f64,
+    pub avg_cluster_cap: f64,
     pub pack_ratio_pct: f64,
+    pub ipc_colocated: u64,
+    pub parked_saves: u64,
+    pub quarantined: u64,
     pub guard_trips: u64,
     pub preempt_kicks: u64,
 }
@@ -70,6 +74,8 @@ pub struct BenchOptions<'a> {
     pub cooldown_secs: u64,
     pub lat_budget_us: u64,
     pub profile: PowerProfile,
+    pub guided_dvfs: bool,
+    pub nn_only: bool,
     pub initial_weights: NnWeights,
     pub save_weights_path: Option<&'a Path>,
     pub markdown: bool,
@@ -91,8 +97,10 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
 
     if !opts.json {
         println!(
-            "wattdog bench — Stock Linux vs In-Kernel sched_ext NN (10->16->3 Q10 | profile={})",
-            opts.profile.label()
+            "wattdog bench — Stock Linux vs In-Kernel sched_ext NN (12->20->4 Q10, 344 params | profile={} | nn_only={} | guided_dvfs={})",
+            opts.profile.label(),
+            opts.nn_only,
+            opts.guided_dvfs && !opts.nn_only
         );
         println!(
             "CPUs: {nr_cpus} | Power: {power_source} | Window: {}s/workload | Rounds: {rounds}\n",
@@ -129,7 +137,12 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
         };
         let mut sched =
             WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
-        let mut dvfs = DynamicDvfsController::new(true, true);
+        let mut dvfs = DynamicDvfsController::with_options(
+            !opts.nn_only,
+            true,
+            opts.guided_dvfs && !opts.nn_only,
+            false,
+        );
         dvfs.update(
             opts.profile,
             ThermalPolicy::Balanced,
@@ -195,6 +208,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
     let mut ksummary = KernelBenchSummary::default();
     let mut perf_acc = 0.0;
     let mut slice_acc = 0.0;
+    let mut cluster_acc = 0.0;
     let mut pack_acc = 0.0;
 
     for r in 0..rounds {
@@ -204,7 +218,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             if !opts.json {
                 println!("[round {}/{}] Measuring Stock Linux (EEVDF)...", r + 1, rounds);
             }
-            run_suite(tel, opts.duration_secs, nr_cpus, !opts.json)
+            run_suite(tel, opts.duration_secs, nr_cpus, !opts.json, None)
         };
 
         let mut run_wattdog = |tel: &mut TelemetryReader| -> Result<Vec<WorkloadResult>> {
@@ -229,7 +243,12 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             };
             let mut sched =
                 WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_weights, &cfg)?;
-            let mut dvfs = DynamicDvfsController::new(true, true);
+            let mut dvfs = DynamicDvfsController::with_options(
+                !opts.nn_only,
+                true,
+                opts.guided_dvfs && !opts.nn_only,
+                false,
+            );
             dvfs.update(
                 opts.profile,
                 ThermalPolicy::Balanced,
@@ -237,20 +256,52 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 probe_hw.hwmon.cpu_temp_c,
                 probe_hw.on_battery,
                 probe_hw.battery.as_ref().map(|b| b.capacity_pct),
-                256.0,
-                10.0,
+                160.0,
+                5.0,
                 0,
             );
             let _ = sched.read_stats_delta();
-            let res = run_suite(tel, opts.duration_secs, nr_cpus, !opts.json);
-            let ks = sched.read_stats_delta();
-            ksummary.nn_inferences += ks.nn_inferences;
-            ksummary.dispatches += ks.dispatches;
-            ksummary.guard_trips += ks.lat_guard_trips;
-            ksummary.preempt_kicks += ks.preempt_kicks;
-            perf_acc += ks.avg_perf;
-            slice_acc += ks.avg_slice_ms;
-            pack_acc += ks.pack_ratio_pct;
+            let mut live_ctx = LiveBenchCtx {
+                sched: &mut sched,
+                dvfs: &mut dvfs,
+                profile: opts.profile,
+                on_battery: probe_hw.on_battery,
+                batt_pct: probe_hw.battery.as_ref().map(|b| b.capacity_pct),
+                temp_c: probe_hw.hwmon.cpu_temp_c,
+                acc_inferences: 0,
+                acc_dispatches: 0,
+                acc_ipc: 0,
+                acc_parked: 0,
+                acc_quar: 0,
+                acc_guard: 0,
+                acc_preempt: 0,
+                perf_sum: 0.0,
+                slice_sum: 0.0,
+                cluster_sum: 0.0,
+                pack_sum: 0.0,
+                samples: 0,
+            };
+            let res = run_suite(
+                tel,
+                opts.duration_secs,
+                nr_cpus,
+                !opts.json,
+                Some(&mut live_ctx),
+            );
+            let ks = live_ctx.sched.read_stats_delta();
+            live_ctx.absorb(&ks);
+            ksummary.nn_inferences += live_ctx.acc_inferences;
+            ksummary.dispatches += live_ctx.acc_dispatches;
+            ksummary.ipc_colocated += live_ctx.acc_ipc;
+            ksummary.parked_saves += live_ctx.acc_parked;
+            ksummary.quarantined += live_ctx.acc_quar;
+            ksummary.guard_trips += live_ctx.acc_guard;
+            ksummary.preempt_kicks += live_ctx.acc_preempt;
+            let n = live_ctx.samples.max(1) as f64;
+            perf_acc += live_ctx.perf_sum / n;
+            slice_acc += live_ctx.slice_sum / n;
+            cluster_acc += live_ctx.cluster_sum / n;
+            pack_acc += live_ctx.pack_sum / n;
             drop(dvfs);
             drop(sched);
             Ok(res)
@@ -277,6 +328,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
 
     ksummary.avg_perf = perf_acc / rounds as f64;
     ksummary.avg_slice_ms = slice_acc / rounds as f64;
+    ksummary.avg_cluster_cap = cluster_acc / rounds as f64;
     ksummary.pack_ratio_pct = pack_acc / rounds as f64;
 
     let stock_avg = average_rounds(&stock_rounds);
@@ -347,40 +399,104 @@ fn average_rounds(rounds: &[Vec<WorkloadResult>]) -> Vec<WorkloadResult> {
     out
 }
 
+struct LiveBenchCtx<'a, 'obj> {
+    sched: &'a mut WattdogScheduler<'obj>,
+    dvfs: &'a mut DynamicDvfsController,
+    profile: PowerProfile,
+    on_battery: bool,
+    batt_pct: Option<u32>,
+    temp_c: Option<f64>,
+    acc_inferences: u64,
+    acc_dispatches: u64,
+    acc_ipc: u64,
+    acc_parked: u64,
+    acc_quar: u64,
+    acc_guard: u64,
+    acc_preempt: u64,
+    perf_sum: f64,
+    slice_sum: f64,
+    cluster_sum: f64,
+    pack_sum: f64,
+    samples: u64,
+}
+
+impl<'a, 'obj> LiveBenchCtx<'a, 'obj> {
+    fn absorb(&mut self, ks: &crate::scheduler::KernelStatsDelta) {
+        self.acc_inferences += ks.nn_inferences;
+        self.acc_dispatches += ks.dispatches;
+        self.acc_ipc += ks.ipc_colocated;
+        self.acc_parked += ks.parked_saves;
+        self.acc_quar += ks.quarantined;
+        self.acc_guard += ks.lat_guard_trips;
+        self.acc_preempt += ks.preempt_kicks;
+        if ks.nn_inferences > 0 {
+            self.perf_sum += ks.avg_perf;
+            self.slice_sum += ks.avg_slice_ms;
+            self.cluster_sum += ks.avg_cluster_cap;
+            self.pack_sum += ks.pack_ratio_pct;
+            self.samples += 1;
+        }
+    }
+
+    fn poll_closed_loop(&mut self) {
+        let ks = self.sched.read_stats_delta();
+        self.absorb(&ks);
+        let active_pct = if ks.per_cpu.is_empty() {
+            10.0
+        } else {
+            let busy = ks.per_cpu.iter().filter(|c| c.is_busy).count() as f64;
+            (busy / ks.per_cpu.len() as f64) * 100.0
+        };
+        let eff_perf = if ks.nn_inferences > 0 { ks.avg_perf } else { 160.0 };
+        self.dvfs.update(
+            self.profile,
+            ThermalPolicy::Balanced,
+            None,
+            self.temp_c,
+            self.on_battery,
+            self.batt_pct,
+            eff_perf,
+            active_pct,
+            ks.lat_guard_trips,
+        );
+    }
+}
+
 fn run_suite(
     tel: &mut TelemetryReader,
     secs: u64,
     nr_cpus: usize,
     verbose: bool,
+    mut live: Option<&mut LiveBenchCtx<'_, '_>>,
 ) -> Vec<WorkloadResult> {
     let dur = Duration::from_secs(secs.max(2));
     let mut out = Vec::new();
 
     // 1. Idle sit
-    out.push(measure_workload(tel, "idle", verbose, || {
+    out.push(measure_workload(tel, "idle", verbose, live.as_deref_mut(), || {
         thread::sleep(dur);
         0.0
     }));
 
     // 2. Interactive periodic bursts (timer/wakeup scheduling jitter p99)
-    out.push(measure_workload(tel, "interactive-burst", verbose, || {
+    out.push(measure_workload(tel, "interactive-burst", verbose, live.as_deref_mut(), || {
         run_interactive_probe(dur, 4)
     }));
 
     // 3. IPC ping-pong (synchronous wakeup chain under light background load)
-    out.push(measure_workload(tel, "ipc-pingpong", verbose, || {
+    out.push(measure_workload(tel, "ipc-pingpong", verbose, live.as_deref_mut(), || {
         run_ipc_pingpong(dur)
     }));
 
     // 4. Parallel compute throughput (fixed work -> real wall time, Joules & EDP!)
     let threads = (nr_cpus / 2).clamp(2, 8);
-    out.push(measure_workload(tel, "compute-fixed", verbose, || {
+    out.push(measure_workload(tel, "compute-fixed", verbose, live.as_deref_mut(), || {
         run_fixed_compute(threads, 450_000_000);
         0.0
     }));
 
     // 5. Mixed background batch + foreground interactive latency probe
-    out.push(measure_workload(tel, "mixed-bg+ui", verbose, || {
+    out.push(measure_workload(tel, "mixed-bg+ui", verbose, live.as_deref_mut(), || {
         let stop = Arc::new(AtomicBool::new(false));
         let mut bg = Vec::new();
         for t in 0..threads.min(4) {
@@ -407,16 +523,37 @@ fn run_suite(
     out
 }
 
-fn measure_workload<F: FnOnce() -> f64>(
+fn measure_workload<F: FnOnce() -> f64 + Send>(
     tel: &mut TelemetryReader,
     name: &'static str,
     verbose: bool,
+    live: Option<&mut LiveBenchCtx<'_, '_>>,
     f: F,
 ) -> WorkloadResult {
     let _ = tel.sample_fast();
-    let t0 = Instant::now();
-    let p99_us = f();
-    let wall_secs = t0.elapsed().as_secs_f64().max(0.05);
+    let (p99_us, wall_secs) = if let Some(ctx) = live.filter(|c| c.dvfs.status.active) {
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            let handle = s.spawn(|| {
+                let wt0 = Instant::now();
+                let v = f();
+                let w = wt0.elapsed().as_secs_f64().max(0.05);
+                done.store(true, Ordering::Release);
+                (v, w)
+            });
+            while !done.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(80));
+                if !done.load(Ordering::Acquire) {
+                    ctx.poll_closed_loop();
+                }
+            }
+            handle.join().unwrap_or((0.0, 0.05))
+        })
+    } else {
+        let wt0 = Instant::now();
+        let v = f();
+        (v, wt0.elapsed().as_secs_f64().max(0.05))
+    };
     let hw = tel.sample_fast();
     let avg_watts = hw.primary_watts.unwrap_or(0.0);
     let sys_watts = hw.system_watts;
@@ -587,15 +724,145 @@ fn print_table(report: &BenchReport) {
     }
     let k = &report.kernel;
     println!(
-        "\nKernel NN Summary: inferences={}  dispatches={}  avg_perf={:.0}/1024  avg_slice={:.2}ms  pack={:.1}%  guard_trips={}  kicks={}",
+        "\nKernel NN Summary: inferences={}  dispatches={}  avg_perf={:.0}/1024  avg_slice={:.2}ms  avg_cluster={:.1}CPUs  pack={:.1}%  ipc_coloc={}  parked={}  quar={}  guard={}",
         k.nn_inferences,
         k.dispatches,
         k.avg_perf,
         k.avg_slice_ms,
+        k.avg_cluster_cap,
         k.pack_ratio_pct,
+        k.ipc_colocated,
+        k.parked_saves,
+        k.quarantined,
         k.guard_trips,
-        k.preempt_kicks
     );
+}
+
+/// Dedicated live silicon auto-calibrator (`wattdog train`): evolves all 3 regimes
+/// (`IdleLight`, `InteractiveMixed`, `ComputeHeavy`) directly on your exact CPU's RAPL
+/// microjoules and in-kernel latency histograms, saving the winning weights to `weights_path`.
+pub fn run_silicon_trainer(
+    profile: PowerProfile,
+    lat_budget_us: u64,
+    guided_dvfs: bool,
+    gens_per_regime: u32,
+    initial_bank: [NnWeights; 3],
+    weights_path: &Path,
+) -> Result<()> {
+    let mut tel = TelemetryReader::new();
+    let nr_cpus = tel.nr_cpus();
+    let probe = tel.sample_fast();
+    let (pmin, pmax, lg, smin, smax) = profile.bounds(lat_budget_us);
+    let pwr_press = profile.power_pressure(probe.on_battery, probe.hwmon.cpu_temp_c);
+    let cpu_cap = profile.active_cpu_cap(nr_cpus, probe.on_battery);
+
+    println!(
+        "=== wattdog live silicon trainer (12->20->4 Q10, 344×3 params | profile={} | guided_dvfs={guided_dvfs}) ===",
+        profile.label()
+    );
+    println!(
+        "Calibrating 3 regimes × {gens_per_regime} gen(s) (7 candidates/gen) directly on real RAPL + kernel p99...\n"
+    );
+
+    let cfg = SchedulerConfig {
+        perf_min: pmin,
+        perf_max: pmax,
+        lat_guard_us: lg,
+        slice_min_us: smin,
+        slice_max_us: smax,
+        power_pressure: pwr_press,
+        active_cpu_cap: cpu_cap,
+        quarantine_enabled: true,
+        nn_enabled: true,
+    };
+
+    let mut open_obj = MaybeUninit::<OpenObject>::uninit();
+    let mut sched = WattdogScheduler::attach(&mut open_obj, nr_cpus, &initial_bank[0], &cfg)?;
+    let mut dvfs = DynamicDvfsController::with_options(true, true, guided_dvfs, false);
+    dvfs.update(
+        profile,
+        ThermalPolicy::Balanced,
+        None,
+        probe.hwmon.cpu_temp_c,
+        probe.on_battery,
+        probe.battery.as_ref().map(|b| b.capacity_pct),
+        256.0,
+        10.0,
+        0,
+    );
+
+    let mut bank = crate::nn::RegimeCmaBank::new(initial_bank, lg as f64, 0x5452_4149);
+    let eval_dur = Duration::from_millis(700);
+    let threads = (nr_cpus / 2).clamp(2, 6);
+
+    for (r_idx, r_name) in [
+        (0usize, "IDLE/LIGHT"),
+        (1usize, "MIXED/UI  "),
+        (2usize, "COMPUTE   "),
+    ] {
+        let trainer = &mut bank.trainers[r_idx];
+        let total_evals = (gens_per_regime.max(1) as usize) * trainer.lambda();
+        let mut init_loss = f64::INFINITY;
+
+        for step in 0..total_evals {
+            let cand = trainer.current_candidate();
+            sched.hot_swap_weights(&cand, trainer.generation)?;
+            let _ = tel.sample_fast();
+            let _ = sched.read_stats_delta();
+
+            // Run representative silicon probe for this exact regime
+            match r_idx {
+                0 => {
+                    let _ = run_ipc_pingpong(eval_dur);
+                }
+                1 => {
+                    let _ = run_interactive_probe(eval_dur, 3);
+                }
+                _ => {
+                    run_fixed_compute(threads, 140_000_000);
+                }
+            }
+
+            let hw = tel.sample_fast();
+            let ks = sched.read_stats_delta();
+            let watts = hw.primary_watts.unwrap_or(5.0);
+            let m = EvalMetrics {
+                avg_watts: watts,
+                p99_lat_us: ks.p99_lat_us,
+                guard_trips: ks.lat_guard_trips,
+                c3_pct: hw.deepest_cstate_pct,
+                active_util_frac: hw.c0_active_pct / 100.0,
+            };
+            let (loss, _) = trainer.compute_loss(m);
+            if step == 0 {
+                init_loss = loss;
+            }
+            let (_, gen_done, _) = trainer.report_and_next(m);
+            if gen_done || step + 1 == total_evals {
+                println!(
+                    "  [{r_name}] gen={:<2}  W={:5.2}W  deepC={:4.1}%  cluster={:4.1}CPUs  p99={:4.0}µs  loss={:.2} (prior {:.2} -> best {:.2})",
+                    trainer.generation,
+                    watts,
+                    hw.deepest_cstate_pct,
+                    ks.avg_cluster_cap,
+                    ks.p99_lat_us,
+                    loss,
+                    init_loss,
+                    trainer.best_loss,
+                );
+            }
+        }
+    }
+
+    drop(dvfs);
+    drop(sched);
+
+    bank.save_to(weights_path)?;
+    println!(
+        "\nSaved silicon-calibrated 3-regime weights (12->20->4 Q10) -> {}",
+        weights_path.display()
+    );
+    Ok(())
 }
 
 fn print_markdown(report: &BenchReport) {
