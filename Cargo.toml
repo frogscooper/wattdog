@@ -1,6 +1,6 @@
 [package]
 name = "wattdog"
-version = "0.1.0"
+version = "0.7.1"
 edition = "2024"
 description = "An in-kernel eBPF neural network (sched_ext) + hardware power profiler & optimizer for Linux"
 license = "MIT OR Apache-2.0"
