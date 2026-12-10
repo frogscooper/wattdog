@@ -1084,18 +1084,34 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             }
         }
 
-        /* Fast-path 1: Zero-IPI Same-CPU Sync IPC Handoff!
+        /* Fast-path 1: Zero-IPI Same-CPU Sync IPC Handoff (Golden-Core Anchored!):
          * When a synchronous wake occurs (`SCX_WAKE_SYNC`), the waker is about to sleep
-         * immediately (pipe/futex/mpsc/Wayland/PipeWire). If the waker is a short-burst
-         * IPC task (not a 100% CPU hog) and queues are empty, hand off directly onto
-         * `waker_cpu`'s SCX_DSQ_LOCAL: ZERO IPI, ZERO SMT wake, 100% warm L1 hit, and
-         * 15/16 CPUs stay in deep C3! Otherwise fall back to waker's idle SMT sibling. */
+         * immediately (pipe/futex/mpsc/Wayland/PipeWire).
+         * - If waker is NOT yet on the #1 silicon-binned golden anchor core (`pack_rank >= 2`)
+         *   and `anchor0` is idle, migrate ONCE onto `anchor0` so all subsequent ping-pong
+         *   turns run on the golden core with asymmetric turbo headroom!
+         * - Once on the golden core (or if anchor0 is busy), hand off directly onto
+         *   `waker_cpu`'s SCX_DSQ_LOCAL: ZERO IPI, ZERO SMT wake, 100% warm L1 hit, and
+         *   15/16 CPUs stay in deep C3! */
         bool ipc_placed = false;
         if (!quarantined_decision && (wake_flags & SCX_WAKE_SYNC) && lat_calm && qlen < 4 &&
             tctx && tctx->ewma_run_ns > 0 && tctx->ewma_run_ns < 500000ULL) {
             struct cpu_rt_state *waker_st = get_cpu_state(waker_cpu);
-            s32 w_sib = get_smt_sibling(waker_cpu);
-            if (qlen == 0 && waker_st && waker_st->cur_task_duty < 512 &&
+            struct wattdog_cpu_topo *waker_topo = get_cpu_topo(waker_cpu);
+            s32 w_sib = waker_topo ? waker_topo->smt_sibling : -1;
+            s32 anchor0 = get_pack_cpu(0);
+            if (qlen == 0 && waker_topo && waker_topo->pack_rank >= 2 &&
+                anchor0 >= 0 && bpf_cpumask_test_cpu(anchor0, p->cpus_ptr) &&
+                scx_bpf_test_and_clear_cpu_idle(anchor0)) {
+                cpu = anchor0;
+                is_idle = true;
+                packed_decision = true;
+                ipc_placed = true;
+                if (st) {
+                    st->ipc_colocated++;
+                    st->parked_saves++;
+                }
+            } else if (qlen == 0 && waker_st && waker_st->cur_task_duty < 512 &&
                 bpf_cpumask_test_cpu(waker_cpu, p->cpus_ptr)) {
                 cpu = waker_cpu;
                 is_idle = true; /* forces direct SCX_DSQ_LOCAL insert on waker_cpu */
@@ -1162,12 +1178,12 @@ s32 BPF_STRUCT_OPS(wattdog_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
                 if (quarantined_decision) {
                     eff_cap = qcap;
                 } else if (crisp_ui) {
-                    /* Warm-C0 Anchor + Periodic Timer Phase Coalescing:
-                     * Keep crisp/periodic UI bursts tightly on the efficiency anchor core so
-                     * it stays warm in C0/C1/C2 (0-18us wake instead of 350us C3 cold exit!)
-                     * while remaining physical cores stay in uninterrupted deep C3! */
+                    /* Warm-C0 Golden-Core Anchor + Periodic Timer Phase Coalescing:
+                     * Keep crisp/periodic UI bursts tightly on the top 2 golden cores (up to
+                     * 4 logical CPUs when >=8 CPUs exist) so concurrent UI bursts never spill
+                     * onto cold 350us C3 cores while remaining physical cores stay in deep C3! */
                     start_rank = 0;
-                    eff_cap = qcap;
+                    eff_cap = ctrl->nr_cpus >= 8 ? 4 : qcap;
                     clean_pref = false;
                     if (core0_dirty && bpf_cpumask_test_cpu(anchor0, p->cpus_ptr)) {
                         s32 sib0 = get_smt_sibling(anchor0);
@@ -1439,22 +1455,29 @@ void BPF_STRUCT_OPS(wattdog_running, struct task_struct *p)
         }
         cst->run_start_ns = now;
         cst->cur_task_duty = task_duty;
-        /* Only feed latency-sensitive foreground tasks (sync wakeups, high-prio tasks, crisp UI
-         * bursts, and short non-packed bursts) into the latency guardrail EWMA. Intentionally
-         * packed/quarantined background pollers in PACK_DSQ and sustained multi-ms compute
-         * threads sharing 22ms throughput slices must never cause false guardrail trips! */
-        bool track_lat = !tctx || (
-            !tctx->last_quarantined &&
-            (tctx->sync_wake || p->scx.weight > 100 ||
-             (!tctx->last_packed && tctx->ewma_run_ns < 2000000ULL) ||
-             (tctx->ewma_run_ns > 0 && tctx->ewma_run_ns < 450000ULL &&
-              tctx->ewma_sleep_ns >= 2500000ULL))
+        /* Track genuine latency-sensitive foreground tasks (sync wakeups, high-prio tasks,
+         * and crisp periodic UI bursts) for the latency guardrail AND feed realized delay
+         * straight back into `tctx->nn_recur_state` (closed-loop per-task outcome-feedback
+         * recurrence -> self-heals tail latency on the very next wakeup!). */
+        bool is_fg_lat = tctx && !tctx->last_quarantined && (
+            tctx->sync_wake ||
+            p->scx.weight > 100 ||
+            (tctx->ewma_run_ns > 0 && tctx->ewma_run_ns < 450000ULL &&
+             tctx->ewma_sleep_ns >= 2500000ULL)
         );
-        if (track_lat) {
-            u32 lat_us = (u32)(lat_ns >> 10);
-            if (lat_us > 65535)
-                lat_us = 65535;
+        u32 lat_us = (u32)(lat_ns >> 10);
+        if (lat_us > 65535)
+            lat_us = 65535;
+        if (is_fg_lat) {
             cst->ewma_lat_us = (cst->ewma_lat_us * 7 + lat_us) >> 3;
+            /* Outcome-feedback recurrence: if this foreground task waited >200us, boost its
+             * recurrent memory toward 1024 so SwiGLU RecurMem elevates urgency next wakeup! */
+            if (lat_us > 200) {
+                s32 bump = clamp_s32(512 + (s32)((lat_us - 200) >> 1), 512, 1024);
+                tctx->nn_recur_state = (tctx->nn_recur_state + bump) >> 1;
+            } else if (lat_us < 80 && tctx->nn_recur_state > 384) {
+                tctx->nn_recur_state = (tctx->nn_recur_state * 7 + 384) >> 3;
+            }
         }
     }
 

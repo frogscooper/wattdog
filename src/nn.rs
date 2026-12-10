@@ -268,14 +268,15 @@ impl NnWeights {
         let mut w_skip = [[0.0f32; NN_IN]; NN_OUT];
 
         // Helper: gate index for pair j is `g = j + NN_PAIRS`
-        // 0: ComputeBst — Sustained ALU compute / high util / util ramp-up (boosted by tgid_par)
+        // 0: ComputeBst — Sustained ALU compute / high util / util ramp-up, GATED OFF for nice>0 batch!
         w1[0][0] = 0.85;  // cpu_util
         w1[0][3] = 0.90;  // task_duty
         w1[0][18] = 0.70; // cpu_bound (slice exhaustion!)
         w1[0][16] = 0.40; // util_vel
         b1[0] = -0.65;
-        w1[12][12] = 0.35; // gate: open at 0.85, boosts to 1.0 on parallel tgid_par
-        b1[12] = 0.85;
+        w1[12][12] = 0.35; // gate: boosts to 1.0 on parallel tgid_par
+        w1[12][9] = 1.40;  // gate: requires normal+ priority (task_prio>=0.5 -> open; nice+19 -> 0!)
+        b1[12] = 0.15;     // 0.15 + 1.40*0.5 = 0.85 at normal prio; 0.15 + 0.04 = 0.19 at nice+19!
         w2[0][0] = 0.70;
         w2[1][0] = -0.85;
         w2[2][0] = 0.85;
@@ -324,20 +325,20 @@ impl NnWeights {
         w2[3][3] = -0.75;
         w2[4][3] = 0.10;
 
-        // 4: BgQuar — Chatty low-duty / nice+19 background task, GATED OFF on sync/lat/compute!
+        // 4: BgQuar — Chatty low-duty / nice+19 background batch, stays OPEN for nice+19 batch jobs!
         w1[4][2] = 0.70;  // wake_rate
-        w1[4][3] = -0.55; // low task_duty
-        w1[4][9] = -0.95; // low task_prio (nice > 0)
-        b1[4] = 0.50;
-        w1[16][7] = -0.95;  // gate OFF on sync_wake
-        w1[16][4] = -0.80;  // gate OFF on recent_lat
-        w1[16][18] = -0.60; // gate OFF on sustained compute
+        w1[4][3] = -0.45; // low task_duty
+        w1[4][9] = -1.45; // strong nice > 0 detector (nice+19 -> +0.85!)
+        b1[4] = 0.80;
+        w1[16][7] = -0.95; // gate OFF on sync_wake
+        w1[16][4] = -0.80; // gate OFF on recent_lat
+        w1[16][12] = -0.80;// gate OFF on parallel foreground launch
         b1[16] = 1.00;
-        w2[0][4] = -0.55;
-        w2[1][4] = 1.05;
-        w2[2][4] = 0.35;
-        w2[3][4] = -0.90;
-        w2[4][4] = -1.05; // negative urgency -> defer vdeadline behind foreground!
+        w2[0][4] = -0.65;
+        w2[1][4] = 1.25;
+        w2[2][4] = 0.40;
+        w2[3][4] = -1.10;
+        w2[4][4] = -1.15; // strongly negative urgency -> defer vdeadline behind foreground!
 
         // 5: DeepC3 — Quiet system (most cores asleep, micro-burst) -> collapse cluster to 2 CPUs,
         //             GATED OFF instantly by runq_depth OR velocity surge!
@@ -387,21 +388,22 @@ impl NnWeights {
         w2[3][7] = -0.90;
         w2[4][7] = 0.95; // crisp IPC virtual deadline!
 
-        // 8: ParAllCore — Multi-thread parallel process launch (tgid_par) + sustained compute -> FULL CLUSTER!
+        // 8: ParAllCore — Multi-thread parallel launch (tgid_par) + sustained normal-prio compute -> FULL CLUSTER!
         w1[8][12] = 1.35; // tgid_par (microsecond 1!)
         w1[8][11] = 1.05; // burst_stab
         w1[8][5] = 0.55;  // active_cpu
         w1[8][18] = 0.55; // cpu_bound
         b1[8] = -0.35;
-        w1[20][16] = 0.30; // gate: 0.85 at steady, 1.0 on util_vel ramp-up
-        b1[20] = 0.70;
+        w1[20][16] = 0.30; // gate: boosts on util_vel ramp-up
+        w1[20][9] = 1.40;  // gate: requires normal+ priority (nice+19 batch stays packed!)
+        b1[20] = 0.00;     // 0.0 + 1.40*0.5 + 0.30*0.5 = 0.85 at normal prio; ~0.19 at nice+19!
         w2[0][8] = 0.65;
         w2[1][8] = -1.25;
         w2[2][8] = 1.05;
         w2[3][8] = 1.45;
         w2[4][8] = -0.10;
 
-        // 9: PeriodicUI — Clockwork periodic timer (60/144/240Hz UI/audio) -> coalesce on warm anchor + crisp urgency!
+        // 9: PeriodicUI — Clockwork periodic timer (60/144/240Hz UI/audio) -> coalesce on warm golden core!
         w1[9][14] = 1.05; // periodic
         w1[9][13] = 0.35; // cache_hot
         b1[9] = -0.25;
@@ -414,7 +416,7 @@ impl NnWeights {
         w2[1][9] = 0.85;
         w2[2][9] = -0.20;
         w2[3][9] = -0.75;
-        w2[4][9] = 0.55; // positive urgency keeps periodic UI/audio p99 razor-low!
+        w2[4][9] = 0.15; // gentle urgency (high urgency comes from sync/lat/outcome-recurrence!)
 
         // 10: HighPrio — Nice < 0 / audio / compositor sprint -> boost, spread, max urgency!
         w1[10][9] = 1.30; // task_prio (>0.5)
@@ -428,18 +430,20 @@ impl NnWeights {
         w2[3][10] = 0.65;
         w2[4][10] = 1.15;
 
-        // 11: RecurMem — Per-task recurrent temporal persistence across wakeups (prevents PACK<->SPREAD thrashing!)
-        w1[11][19] = 1.10; // task_recur (>0.5 means task was recently spread/urgent!)
-        w1[11][11] = 0.40; // burst_stab
-        w1[11][18] = 0.40; // cpu_bound
-        b1[11] = -0.60;    // silent when task_recur <= 0.54 and not compute
-        w1[23][8] = -0.25; // slightly softer under heavy battery pressure
-        b1[23] = 1.00;
-        w2[0][11] = 0.35;
+        // 11: RecurMem — Per-task outcome-feedback recurrence!
+        //     Fires when this specific task suffered >200us delay on its previous dispatch
+        //     (task_recur > 0.65) or sustained compute -> self-heals per-task p99!
+        w1[11][19] = 1.25; // task_recur (outcome-feedback memory!)
+        w1[11][11] = 0.35; // burst_stab
+        w1[11][18] = 0.35; // cpu_bound
+        b1[11] = -0.70;    // silent when task_recur <= 0.56 and calm
+        w1[23][9] = 1.20;  // gate: normal+ priority only
+        b1[23] = 0.40;
+        w2[0][11] = 0.50;
         w2[1][11] = -0.55;
-        w2[2][11] = 0.35;
-        w2[3][11] = 0.65;
-        w2[4][11] = 0.25;
+        w2[2][11] = 0.20;
+        w2[3][11] = 0.60;
+        w2[4][11] = 0.75; // self-healing per-task urgency boost when delayed!
 
         // Direct linear residual skip highway (W_skip: 20 -> 5) for crisp physical baseline laws
         // out[0]: perf_delta
@@ -479,16 +483,17 @@ impl NnWeights {
         w_skip[4][4] = 0.45;   // +recent_lat
         w_skip[4][7] = 0.55;   // +sync_wake
         w_skip[4][9] = 0.35;   // +task_prio
-        w_skip[4][14] = 0.18;  // +periodic (crisp periodic UI/audio)
+        w_skip[4][14] = 0.14;  // +periodic (gentle periodic UI nudge)
         w_skip[4][17] = 0.24;  // +runq_vel
         w_skip[4][18] = -0.35; // -cpu_bound (batch ALU yields vdeadline to UI!)
+        w_skip[4][19] = 0.30;  // +task_recur (outcome-feedback self-healing urgency!)
 
-        // Baseline bias compensated for steady-state centered features (vel=0.5, task_prio=0.5)
+        // Baseline bias compensated for steady-state centered features (vel=0.5, task_prio=0.5, recur=0.5)
         b2[0] = -0.47; // -0.18 - 0.5*(0.28 + 0.30)
         b2[1] = 0.44;  //  0.15 + 0.5*(0.24 + 0.34)
         b2[2] = 0.04;  // -0.05 + 0.5*(0.18)
         b2[3] = -0.58; // -0.25 - 0.5*(0.30 + 0.36)
-        b2[4] = -0.30; // neutral/slight background bias until sync/UI/prio/lat fires!
+        b2[4] = -0.45; // neutral/background bias until sync/UI/prio/lat/outcome-delay fires!
 
         Self {
             w1,
@@ -898,7 +903,11 @@ impl OnlineCmaEs {
     pub fn compute_loss(&self, m: EvalMetrics) -> (f64, f64) {
         let excess =
             ((m.p99_lat_us - self.lat_budget_us) / self.lat_budget_us.max(100.0)).max(0.0);
-        let lat_penalty = 25.0 * excess * excess + if excess > 0.0 { 4.0 * excess } else { 0.0 };
+        // Smooth sub-budget tail-latency gradient (+0.0008/us = 0.08W per 100us) teaches CMA-ES
+        // to keep p99 razor-low even below the hard budget, without overriding real Watt savings!
+        let smooth_lat = 0.0008 * m.p99_lat_us.min(self.lat_budget_us);
+        let lat_penalty =
+            smooth_lat + 25.0 * excess * excess + if excess > 0.0 { 4.0 * excess } else { 0.0 };
         let guard_penalty = (m.guard_trips as f64) * 2.5;
         let c3_bonus = 0.012 * m.c3_pct.clamp(0.0, 100.0);
 
@@ -1275,10 +1284,20 @@ mod tests {
         let nice_bg = [384, 64, 512, 192, 24, 192, 1024, 0, 768, 32, 0, 0, 0, 512, 0, 1024, 512, 512, 0, 256];
         let out_nice = nn.infer_fixed(nice_bg);
 
+        let nice_batch = [384, 64, 192, 640, 32, 256, 1024, 0, 768, 32, 0, 512, 0, 512, 0, 1024, 512, 512, 512, 256];
+        let out_nice_batch = nn.infer_fixed(nice_batch);
+
         let surge = [320, 256, 384, 512, 32, 256, 0, 0, 256, 512, 0, 256, 256, 256, 0, 1024, 1024, 1024, 512, 512];
         let cool = [320, 256, 384, 512, 32, 256, 0, 0, 256, 512, 0, 256, 256, 256, 0, 1024, 0, 0, 512, 512];
         let out_surge = nn.infer_fixed(surge);
         let out_cool = nn.infer_fixed(cool);
+
+        assert!(
+            out_nice_batch[1] > 0 && out_nice_batch[4] < 0,
+            "expected nice+19 batch to stay packed ({}) with negative urgency ({})",
+            out_nice_batch[1],
+            out_nice_batch[4]
+        );
 
         assert!(
             out_ui[0] > out_light[0],

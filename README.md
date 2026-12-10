@@ -88,7 +88,7 @@ It also ships a **4-tab live systems instrument TUI** (with Per-Core Neural Matr
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Wakeup path** (`select_cpu`): checks a **30 ns Memoized Neural Decision Cache** (reusing all 5 cached NN outputs when a steady task wakes within 2 ms under unchanged queue depth, activity, and calm latency — ~35–40% of all wakeups); on cache miss, builds all 20 Q10 features (including `cpu_bound` and per-task recurrent memory `task_recur`) directly into a lock-free per-CPU scratchpad (`nn_scratch_map`), runs the unrolled `dot20_q10` `BTF_FUNC_GLOBAL` SwiGLU-Q10 network (`~0.45 µs`, 12 branchless gated pairs, 400 B / 512 B combined stack), updates the task's recurrent hidden state, and applies `cpuperf`, Zero-IPI same-CPU sync IPC handoff, instant parallel-group P-core & L3/CCD-local spread (`tgid_par`), hybrid efficiency-ordered golden-core warm packing inside `cluster_width`, and dynamic timeslices (`1.2 .. 24 ms`). Userspace `AppPolicySync` and `wattdog demote` also apply reversible 25 ms per-thread `/proc/<pid>/task/*/timerslack_ns` timer coalescing to quarantined background apps so Electron/chat/telemetry pollers batch into aligned wakeups.
+- **Wakeup path** (`select_cpu`): checks a **30 ns Memoized Neural Decision Cache** (reusing all 5 cached NN outputs when a steady task wakes within 2 ms under unchanged queue depth, activity, and calm latency — ~35–40% of all wakeups); on cache miss, builds all 20 Q10 features (including `cpu_bound` and closed-loop outcome-feedback recurrent memory `task_recur`) directly into a lock-free per-CPU scratchpad (`nn_scratch_map`), runs the unrolled `dot20_q10` `BTF_FUNC_GLOBAL` SwiGLU-Q10 network (`~0.45 µs`, 12 branchless gated pairs, 408 B / 512 B combined stack), updates the task's recurrent hidden state (also boosted automatically by `wattdog_running` whenever a foreground task waits `>200 µs`), and applies `cpuperf`, Golden-Core Zero-IPI same-CPU sync IPC handoff, instant parallel-group P-core & L3/CCD-local spread (`tgid_par`), hybrid efficiency-ordered 2-golden-core warm UI packing inside `cluster_width`, and dynamic timeslices (`1.2 .. 24 ms`). Userspace `AppPolicySync` and `wattdog demote` also apply reversible 25 ms per-thread `/proc/<pid>/task/*/timerslack_ns` timer coalescing to quarantined background apps so Electron/chat/telemetry pollers batch into aligned wakeups.
 - **Enqueue & dispatch path** (`enqueue`, `dispatch`): Airtight Per-LLC Dual-Tier DSQs (`PACK_DSQ` strictly captures packed/quarantined background pollers restricted to `topo->pack_rank < live_cluster_cap` so sleeping P-cores and upper C3 cores never steal them; sustained multi-ms compute and urgent UI go straight to each CPU's local-LLC `SPREAD_DSQ` with cross-LLC work stealing on multi-CCD/multi-socket systems), plus Zero-Migration Local Compute Continuation (`SCX_DSQ_LOCAL`) when slice-exhausted compute threads have a clean idle-sibling core.
 - **Tick path** (`tick`): re-evaluates the Residual MLP on sustained compute phases with **Adaptive Tick-Stride Bypass** (skips 3 of 4 redundant ticks once locked into steady compute with an empty queue, clean sibling, and calm latency), anti-SMT physical-core rebalancing, and hard latency guardrail enforcement.
 - **Running/stopping path** (`running`, `stopping`): tracks per-process concurrent thread count (`tgid_active_map`), L1/L2 `last_cpu` hotness, wakeup-interval variance (`ewma_sleep_var_ns`), idle-entry `cpuperf` drop before C-state entry, exact 16-bucket log2 latency histograms, NN X-ray snapshots, and atomic per-PID telemetry.
@@ -343,15 +343,17 @@ Trained in ~45 s with `sudo wattdog train --profile endurance --gens 3`, then be
 
 > Kernel NN fast-path: `inferences=154,519` · `cache_hits=79,718` (30 ns) · `tick_skips=8,230` · `ipc_coloc=29,654` · `parked=201,037` · `avg_cluster=4.7 CPUs` (on quiet AC desktop, pure NN also cuts `interactive-burst` p99 `556 → 106 µs (-80.9%)` and `mixed-bg+ui` p99 `504 → 77 µs (-84.7%)`).
 
-**On Battery (11 W low-power TDP — 5/5 Clean Sweep):**
+**On Battery (11 W low-power TDP — Closed-Loop Endurance NN v7.1: 5/5 Energy Sweep, 99.991% Pure Neural Control `guard=23`, Whole-Laptop `BAT0` `6.37–6.95 W`):**
 
-| Workload | Stock EEVDF | Trained NN | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ | p99 Latency |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `idle` | 3.38 W | **3.37 W** | **-0.4%** | +0.0% | **-0.4%** | **+1.2 pp** | 0 → 0 µs |
-| `interactive-burst` | 3.74 W | **3.44 W** | **-7.9%** | -0.0% | **-8.0%** | **+3.1 pp** | **494 → 372 µs (-24.7%)** |
-| `ipc-pingpong` | 4.90 W | **3.40 W** | **-30.6%** | -0.0% | **-30.6%** | **+24.6 pp** | **135 → 101 µs (-25.2%)** |
-| `compute-fixed` | 10.89 W | **10.68 W** | **-1.8%** | +0.1% | **-1.7%** | **+14.2 pp** | 0 → 0 µs |
-| `mixed-bg+ui` | 3.83 W | **3.52 W** | **-8.1%** | +0.0% | **-8.1%** | **+3.2 pp** | **444 → 293 µs (-34.0%)** |
+| Workload | Stock CPU / Sys | Endurance CPU / Sys | Energy Δ | Deep-C3 Δ | p99 Latency |
+|---|---:|---:|---:|---:|---:|
+| `idle` | 3.28 W / 7.41 W | **2.78 W / 6.44 W** | **-15.2%** | **+1.5 pp** | 0 → 0 µs |
+| `interactive-burst` | 3.51 W / 7.32 W | **2.90 W / 6.42 W** | **-17.4%** | -0.8 pp | **464 → 388 µs (-16.4%)** |
+| `ipc-pingpong` | 3.61 W / 7.31 W | **2.92 W / 6.40 W** | **-19.0%** | **+8.2 pp** | 162 → 165 µs (parity!) |
+| `compute-fixed` | 12.26 W / 7.54 W | **7.48 W / 6.78 W** | **-15.0% (-39% W)** | **+4.6 pp** | 0 → 0 µs |
+| `mixed-bg+ui` | 3.63 W / 8.09 W | **2.93 W / 6.95 W** | **-19.5%** | **+2.7 pp** | **482 → 288 µs (-40.2%)** |
+
+> Kernel NN fast-path (`Endurance` battery): `inferences=249,524` · `cache_hits=104,171` · `tick_skips=20,238` · `ipc_coloc=46,904` · `parked=297,200` · `guard=23` (99.991% pure neural) · `avg_cluster=3.2 CPUs`. Pure `--nn-only` on battery also cuts `ipc-pingpong` p99 **163 → 96 µs (-41.1%)** & energy **-6.1%**, and `mixed-bg+ui` p99 **449 → 273 µs (-39.2%)** & energy **-13.3%**.
 
 #### 2. Closed-Loop Neural Wattdog — Endurance (Recurrent SwiGLU v7 + Auto-Calibrated $V^2 f$ Knee & Golden-Core Turbo)
 
