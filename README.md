@@ -1,457 +1,467 @@
 # wattdog
 
-**An in-kernel `sched_ext` eBPF neural network + hardware power profiler & optimizer for Linux.**
+````
+             _   _      _
+__ __ ____ _| |_| |_ __| |___  __ _
+\ V  V / _` |  _|  _/ _` / _ \/ _` |
+ \_/\_/\__,_|\__|\__\__,_\___/\__, |
+                              |___/
+````
 
-![Linux 6.12+](https://img.shields.io/badge/Linux-6.12%2B-2b6cb0)
-![sched_ext](https://img.shields.io/badge/sched__ext-eBPF-6b46c1)
-![Rust](https://img.shields.io/badge/Rust-edition%202024-b7410e)
-![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-22c55e)
+wattdog is a small Linux watchdog for watts. It shows how the machine is ticking, which processes keep waking the CPU, and which hardware knobs are still sitting on their defaults. If you ask it to change something, it keeps the old values so you can put them back.
 
-`wattdog` runs a quantized fixed-point **Recurrent SwiGLU-Q10 Bilinear Gated Residual Neural Network** (`20 → 12×2 Gated Pairs → 5 + W_skip(20→5)`, Q10 integer arithmetic, **669 parameters × 3 workload regimes**, 2.6 KB in L1D) **directly inside the Linux kernel's CPU scheduler**, controlling **direct DVFS (`scx_bpf_cpuperf_set`)**, **Learned Neural Virtual Deadlines (`out[4]: urgency`)**, **Per-LLC Dual-Tier DSQs (`PACK_DSQ` + per-LLC `SPREAD_DSQ`s with cross-LLC work stealing)**, **silicon-binned CPPC Golden-Core & hybrid P/E efficiency-ordered packing**, **neural dynamic core-cluster width (`[2..nr_cpus]`)**, **per-task recurrent memory (`task_recur`) + slice-exhaustion detection (`cpu_bound`) + velocity (`d/dt`)**, **C-state-aware Warm-Core Anchoring**, **Zero-IPI Same-CPU Sync IPC Handoff**, **30 ns Memoized Neural Decision Cache**, **reversible 25 ms timer-slack coalescing**, **Sticky Home-Core Compute Affinity + Direct `SCX_DSQ_LOCAL_ON` Dispatch & Instant SMT Escape**, **Adaptive Compute Tick-Stride Bypass**, and **dynamic timeslice modulation** — paired with an **auto-calibrated closed-loop Neural $V^2 f$ Minimum-EDP Knee + Golden-Core Asymmetric Turbo DVFS/EPP/boost/ABM/Hz controller** (plus opt-in `--guided-dvfs` for direct microsecond `schedutil` control on AMD `amd-pstate` & Intel `intel_pstate`).
+On a kernel with [sched_ext](https://github.com/sched-ext/scx), the same program can also run a tiny fixed-point neural net inside the CPU scheduler. It packs quiet work onto fewer cores, and it steps aside when you quit.
 
-In userspace, `sudo wattdog train` first runs a **~3-second live RAPL Silicon $V^2 f$ Knee Sweep** to discover your CPU's exact minimum-EDP frequency ceiling (`calibrated_knee_pct`), then runs a pure-Rust **Paired-Antithetic Noise-Canceling Two-Stage 3-regime EDP-Aware Separable CMA-ES** bank (`Idle/Light`, `Mixed/UI`, `Compute`) that adapts the 165 output+skip weights rapidly in Stage 1 (gens 0–2) before unlocking full 669-parameter SwiGLU refinement in Stage 2, reading real hardware **RAPL energy counters**, **true Compute Energy-Delay Product (`Joules × Wall Time`)**, **whole-system battery discharge (`BAT0`)**, and **`hwmon` APU/GPU PPT + thermal sensors** alongside **in-kernel 16-bucket p99 latency histograms**.
+[![MIT license](https://img.shields.io/badge/license-MIT-22c55e)](LICENSE)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![Linux sched_ext](https://img.shields.io/badge/linux-sched__ext-2f81f7)](https://github.com/sched-ext/scx)
+[![GitHub stars](https://img.shields.io/github/stars/frogscooper/wattdog)](https://github.com/frogscooper/wattdog/stargazers)
 
-It also ships a **4-tab live systems instrument TUI** (with Per-Core Neural Matrix, CPPC `★` golden-core badges, SwiGLU Brain X-Ray, 16-bucket Latency Histogram, per-app mW blame, and live `d`/`u` offender quarantine), a **vendor-agnostic battery charge-limit manager (`wattdog battery`)**, **`wattdog top`**, a **one-command `wattdog endurance` max-hours optimizer** (HID & active-Bluetooth protected), and **`sudo wattdog install` / `uninstall`** for zero-friction persistent tuning across Linux distros.
+## Why you might want it
 
-### Headline measured results (vs Stock Linux EEVDF · 2-round interleaved RAPL & BAT0)
+- You want a checkup that reads the governor, idle state, thermals, and the processes making noise, without installing a pile of tools.
+- You want power tweaks you can undo. USB autosuspend skips mice, keyboards, and touchpads (USB class `03`).
+- You want a one-line status, or JSON, for Waybar, Quickshell, Polybar, or eww.
+- You want to try a sched_ext scheduler that already has a terminal UI, a latency budget, and a way to train weights on your own readings.
 
-- **Pure In-Kernel NN (`--nn-only`, ZERO sysfs/DVFS/boost changes — AC):** `compute-fixed` runs **-0.9% faster** with **-9.4% fewer Joules (-10.3% EDP, +33.3 pp Deep-C3)**; `interactive-burst` **-39.6% energy** (quiet desktop p99 **556 → 106 µs, -80.9%**); `ipc-pingpong` **-31.4% energy**.
-- **Pure In-Kernel NN (`--nn-only` — Battery):** `ipc-pingpong` p99 **163 → 96 µs (-41.1%)** & **-6.1% energy (+14.9 pp C3)**; `mixed-bg+ui` p99 **449 → 273 µs (-39.2%)** & **-13.3% energy**.
-- **Closed-Loop Endurance (Battery, 5/5 Clean Sweep):** whole-laptop `BAT0` drops to **6.37–6.95 W** (**-0.90 to -1.14 W** chassis savings), CPU **-15.0% to -19.5%** across all 5 workloads, `mixed-bg+ui` p99 **482 → 288 µs (-40.2%)**, `ipc-pingpong` p99 **parity (`162 → 165 µs`)**, and **99.991% pure neural control** (`guard=23` across `249,524` inferences).
-- **Closed-Loop Endurance (AC, 5/5 Clean Sweep on Energy & EDP):** `ipc-pingpong` **-51.8%**, `interactive-burst` **-28.8%**, `compute-fixed` **-27.6% Joules (-40.5% W, -10.8% EDP)** via auto-calibrated Silicon $V^2 f$ Knee.
+The examples further down were captured with wattdog 0.7.1 on a 4-CPU virtual machine. That guest has no battery, no RAPL energy counters, and no `/sys/kernel/sched_ext`. The empty readings are the real output from that machine. A laptop with those sensors fills the same commands in.
 
----
+## Features
 
-## Table of contents
+Without attaching a scheduler:
 
-- [Why wattdog?](#why-wattdog)
-- [How it works](#how-it-works)
-- [The in-kernel neural network](#the-in-kernel-neural-network)
-- [Online learning with Workload-Normalized Antithetic CMA-ES](#online-learning-with-workload-normalized-antithetic-cma-es)
-- [Safety guarantees](#safety-guarantees)
-- [Hardware sysfs optimizer](#hardware-sysfs-optimizer)
-- [Requirements](#requirements)
-- [Build](#build)
-- [Usage](#usage)
-- [4-Tab TUI](#4-tab-tui)
-- [Benchmarking](#benchmarking)
-- [Files & persistence](#files--persistence)
-- [Architecture layout](#architecture-layout)
-- [Troubleshooting](#troubleshooting)
-- [Development](#development)
-- [License](#license)
+- `diagnose` prints CPUs, frequency driver, governor, idle governor, C-states, thermals when hwmon has them, and the busiest processes.
+- `top` ranks processes by an estimated milliwatt share plus wakeup rate.
+- `status` prints one line, Waybar JSON (`--waybar`), or a flat JSON object (`--json`).
+- `battery` reads health, cycles, and charge thresholds when the kernel exposes them.
+- `optimize` audits sysfs knobs. With no flags it only prints. `--apply` writes, after saving a snapshot. `--restore` puts the snapshot back.
+- `endurance` applies a stronger battery-hours set (turbo off, a low energy-performance preference, and similar knobs when they exist) and can measure before and after.
+- `config` reads and writes `~/.config/wattdog/config.json`.
+- `inspect` runs the built-in neural net on a handful of made-up workloads. No root, no scheduler.
+- `demote` / `undemote` set nice `+19` and `SCHED_IDLE` on a pid, and set a 25 ms timer slack. `undemote` puts nice `0` and `SCHED_OTHER` back.
+- `export-systemd` prints udev rules and a systemd unit. `install` / `uninstall` put them on the system.
 
----
+With root and a sched_ext kernel:
 
-## Why wattdog?
-
-| Tool | What it does | What it misses |
-|---|---|---|
-| `powertop --auto-tune` | Flips sysfs knobs blindly | Often breaks USB mice/keyboards, no persistence, never checks whether a tweak actually saved watts |
-| `TLP` / `auto-cpufreq` | Static config heuristics | No per-task wakeup patterns, no live p99 scheduling latency, no closed-loop measurement |
-| Stock `schedutil` + `EEVDF` | Reacts to CPU utilization | Spreads light work across idle cores (kicking them out of deep C3/C6), ignores real energy-vs-latency tradeoffs |
-
-`wattdog` closes the loop between **scheduling decisions** and **measured energy**:
-
-1. **In-kernel `sched_ext` Recurrent SwiGLU-Q10 NN (`20 → 12×2 Gated → 5 + W_skip`, 669×3 params)** — uses branchless bilinear gating (`ReLU(v) × clamp01(g)`) for true second-order multiplicative feature interactions, per-task recurrent hidden memory (`task_recur`) and slice-exhaustion detection (`cpu_bound`), a learned 5th output (`urgency`) driving continuous Neural Virtual Deadlines (`vdeadline`), per-LLC `SPREAD_DSQ`s with cross-LLC work stealing, Zero-IPI sync IPC handoff, golden-core warm anchoring, and direct `SCX_DSQ_LOCAL_ON` compute dispatch.
-2. **Workload-normalized online learning** — fits a live online linear power baseline `P̂(u) = P_idle + k·u` so user workload shifts never corrupt CMA-ES, using mirrored antithetic sampling (`+z, -z`) and incumbent drift re-calibration over real watts and in-kernel p99 latency.
-3. **Safe hardware sysfs optimizer** — applies reversible, HID-protected tweaks (including `amd-pstate-epp`/`intel_pstate` EPP, ACPI `platform_profile`, and AMD GPU DPM) with single-knob TUI control, snapshot/rollback, A/B watt verification, and `systemd` + `udev` export.
-
----
-
-## How it works
-
-```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ USER SPACE (Rust · ~1.5s online loop + 4-tab TUI + sysfs optimizer)         │
-│                                                                              │
-│  RAPL Joules + Battery W + hwmon PPT/Temps + C3 Residency + Kernel p99 Hist │
-│                                   │                                          │
-│                                   ▼                                          │
-│   Workload-Normalized Antithetic sep-CMA-ES                                  │
-│   [ loss = (Watts − P̂(util)) + latency penalty − C3 bonus ]                 │
-│                                   │                                          │
-│   atomic double-buffered Q10 weight hot-swap + live AC/thermal pressure      │
-└───────────────────────────────────┼──────────────────────────────────────────┘
-                                    ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ LINUX KERNEL SPACE (sched_ext eBPF · JIT-compiled native x86_64/ARM64)       │
-│                                                                              │
-│  20 Q10 features: cpu_util, runq_depth, wake_rate, task_duty, recent_lat,    │
-│  active_cpu, smt_sib, sync_wake, pwr_press, task_prio, waker_aff, burst_stab │
-│  + tgid_par, cache_hot, periodic, core_cap, util_vel, runq_vel,              │
-│  + cpu_bound (slice exhaustion) & task_recur (per-task recurrent memory!)    │
-│                                   │                                          │
-│                                   ▼                                          │
-│  Recurrent SwiGLU-Q10 (20 → 12×2 Bilinear Gated → 5 + W_skip, 669×3 params)  │
-│      │              │               │               │               │        │
-│      ▼              ▼               ▼               ▼               ▼        │
-│   cpuperf    Per-LLC Dual DSQs  Dynamic Slice  Neural Cluster  Neural vtime  │
-│  + IdleDrop  (Golden-Core PACK) (1.2 .. 24ms)   [2..nr_cpus]   Urgency (vdl) │
-│                                                                              │
-│  + 30ns Memoized NN Cache · Zero-IPI Sync IPC · Direct SCX_DSQ_LOCAL_ON      │
-│  + Instant SMT Escape · Adaptive 4× Compute Tick-Stride · 25ms Timer Slack   │
-│  + Per-CPU Scratchpad · Hard Latency Guardrail · 16-bucket Hist · NN X-Ray   │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
-
-- **Wakeup path** (`select_cpu`): checks a **30 ns Memoized Neural Decision Cache** (reusing all 5 cached NN outputs when a steady task wakes within 2 ms under unchanged queue depth, activity, and calm latency — ~35–40% of all wakeups); on cache miss, builds all 20 Q10 features (including `cpu_bound` and closed-loop outcome-feedback recurrent memory `task_recur`) directly into a lock-free per-CPU scratchpad (`nn_scratch_map`), runs the unrolled `dot20_q10` `BTF_FUNC_GLOBAL` SwiGLU-Q10 network (`~0.45 µs`, 12 branchless gated pairs, 408 B / 512 B combined stack), updates the task's recurrent hidden state (also boosted automatically by `wattdog_running` whenever a foreground task waits `>200 µs`), and applies `cpuperf`, Golden-Core Zero-IPI same-CPU sync IPC handoff, instant parallel-group P-core & L3/CCD-local spread (`tgid_par`), hybrid efficiency-ordered 2-golden-core warm UI packing inside `cluster_width`, and dynamic timeslices (`1.2 .. 24 ms`). Userspace `AppPolicySync` and `wattdog demote` also apply reversible 25 ms per-thread `/proc/<pid>/task/*/timerslack_ns` timer coalescing to quarantined background apps so Electron/chat/telemetry pollers batch into aligned wakeups.
-- **Enqueue & dispatch path** (`enqueue`, `dispatch`): Airtight Per-LLC Dual-Tier DSQs (`PACK_DSQ` strictly captures packed/quarantined background pollers restricted to `topo->pack_rank < live_cluster_cap` so sleeping P-cores and upper C3 cores never steal them; sustained multi-ms compute and urgent UI go straight to each CPU's local-LLC `SPREAD_DSQ` with cross-LLC work stealing on multi-CCD/multi-socket systems), plus Zero-Migration Local Compute Continuation (`SCX_DSQ_LOCAL`) when slice-exhausted compute threads have a clean idle-sibling core.
-- **Tick path** (`tick`): re-evaluates the Residual MLP on sustained compute phases with **Adaptive Tick-Stride Bypass** (skips 3 of 4 redundant ticks once locked into steady compute with an empty queue, clean sibling, and calm latency), anti-SMT physical-core rebalancing, and hard latency guardrail enforcement.
-- **Running/stopping path** (`running`, `stopping`): tracks per-process concurrent thread count (`tgid_active_map`), L1/L2 `last_cpu` hotness, wakeup-interval variance (`ewma_sleep_var_ns`), idle-entry `cpuperf` drop before C-state entry, exact 16-bucket log2 latency histograms, NN X-ray snapshots, and atomic per-PID telemetry.
-
----
-
-## The in-kernel neural network
-
-### Inputs (20 features, normalized Q10 `0..1024`)
-
-| # | Feature | Meaning |
-|---|---|---|
-| 0 | `cpu_util` | CPU utilization EWMA with idle-gap decay & in-flight run ramp |
-| 1 | `runq_depth` | Combined `PACK_DSQ` + local-LLC `SPREAD_DSQ` pressure |
-| 2 | `wake_rate` | Per-CPU wakeup frequency EWMA |
-| 3 | `task_duty` | Task duty ratio (short burst → `0`, sustained compute → `1024`) |
-| 4 | `recent_lat` | Recent foreground wakeup-to-run scheduling latency (`0..4 ms`) |
-| 5 | `active_cpu` | Fraction of system CPUs currently active |
-| 6 | `smt_sib` | SMT sibling busy (`1024` = packing avoids waking a C3 core) |
-| 7 | `sync_wake` | Genuine `SCX_WAKE_SYNC` or high-priority burst hint |
-| 8 | `pwr_press` | Live AC/Battery + CPU thermal headroom pressure from userspace |
-| 9 | `task_prio` | Normalized Linux priority weight (`nice +19` → `0`, `0` → `512`, `-20` → `1024`) |
-| 10 | `waker_aff` | Waker-core / IPC cache affinity (`1024` = same physical core, `640` = same LLC sync) |
-| 11 | `burst_stab` | Sustained multi-ms compute stability (`0` for `<500 µs` micro-bursts, ramps to `1024` at `≥4.5 ms`) |
-| 12 | `tgid_par` | Process-group concurrent active threads (`0` = single thread, `1024` = 5+ parallel threads on µs 1) |
-| 13 | `cache_hot` | L1/L2 cache hotness on `prev_cpu` (`1024` if ran `<250 µs` ago → `0` at `>4.3 ms`) |
-| 14 | `periodic` | Wakeup-interval steadiness (`1024` = clockwork periodic UI/audio/poller timer, `0` = bursty) |
-| 15 | `core_cap` | Normalized hardware core capacity (Intel E-core / ARM LITTLE `~400–700`, P-core / homogeneous `1024`) |
-| 16 | `util_vel` | Utilization acceleration `d(util)/dt` (`512` = steady, `>512` = ramping up, `<512` = cooling down) |
-| 17 | `runq_vel` | Runqueue growth velocity `d(qlen)/dt` (`512` = steady, `>512` = load surge, `<512` = draining) |
-| 18 | `cpu_bound` | Slice-exhaustion vs voluntary-yield EWMA (`1024` = pure ALU compute hog, `0` = voluntarily sleeps/yields) |
-| 19 | `task_recur` | Per-task recurrent hidden memory state fed back across wakeups (`0..1024`, prevents PACK↔SPREAD thrashing) |
-
-### Outputs (5)
-
-| # | Output | Meaning |
-|---|---|---|
-| 0 | `perf_delta` | Centered at `+512` → mapped into `[perf_min .. perf_max]` for `scx_bpf_cpuperf_set()` + Neural $V^2 f$ controller |
-| 1 | `pack_bias` | `> 0` routes into `PACK_DSQ` + golden-core warm packing; `≤ 0` routes into per-LLC `SPREAD_DSQ` + idle P-cores |
-| 2 | `slice_delta` | Centered at `+512` → mapped into `[slice_min .. slice_max]` (`1.2 ms` crisp UI .. `24 ms` coalesced compute) |
-| 3 | `cluster_width` | Centered at `+512` → live active core ceiling `[2 .. nr_cpus]` (`2 CPUs` at idle/IPC → `nr_cpus` during parallel compute) |
-| 4 | `urgency` | Learned **Neural Virtual Deadline** (`[-1024 .. +1024]`): advances `vdeadline` up to `-0.5×slice` & triggers preempt kicks for UI/IPC, or defers background pollers up to `+0.5×slice` |
-
-### Fixed-point Recurrent SwiGLU-Q10 details
-
-- Weights are Q10 (`1024 = 1.0`) `s32` values, clamped to `±3.5`.
-- **669 parameters total** per regime (`2,676 bytes`, fits inside L1D): `24×20 + 24` (12 Value × 12 Gate bilinear pairs) `+ 5×12 + 5 + 5×20` (direct residual skip `W_skip[5][20]`) × **3 independent regimes** (`IdleLight`, `InteractiveMixed`, `ComputeHeavy`).
-- Each hidden pair computes `h[j] = (ReLU(v[j]) * clamp01(g[j])) >> 10` using barrier-protected branchless bit-masks (`relu_branchless` + `clamp_gate_branchless`), enabling true second-order multiplicative interactions in 12 loop iterations with zero BPF verifier branch explosion.
-- Double-buffered 2-slot BPF array map lets userspace hot-swap specialized regime weights with **zero locks and zero stalls**.
-- Starts from a 12-pair **SwiGLU energy-aware residual prior** (`ComputeBst`, `SurgeReact`, `UrgentUI`, `SmtCoal`, `BgQuar`, `DeepC3`, `EcoGate`, `IpcLocal`, `ParAllCore`, `PeriodicUI`, `HighPrio`, `RecurMem`). Run `wattdog inspect` without root, or `sudo wattdog train --gens 3` to auto-calibrate the silicon $V^2 f$ knee + all 3 regimes directly on your CPU's RAPL + true Compute EDP + kernel p99 histograms.
-
----
-
-## Online learning with Paired-Antithetic Noise-Canceling CMA-ES
-
-The trainer is a pure-Rust **Paired-Antithetic Two-Stage EDP-Aware Separable CMA-ES** over all 669 parameters per regime (Stage 1 rapidly adapts the 165 output-head + residual skip weights at `1.65×` std across gens 0–2, then Stage 2 unlocks full 669-param SwiGLU refinement; paired differential normalization cancels inter-pair background desktop power spikes; `ComputeHeavy` directly minimizes true **Energy-Delay Product** `Joules × Wall Time` so compute can never cheat by slowing down):
-
-- **Population `λ = 7`, `μ = 3`**: Candidate 0 is always the best incumbent (elitism + EWMA drift re-calibration so a single lucky idle dip never freezes `best_loss`), followed by 3 exact mirrored pairs `(m + σ·D·z, m − σ·D·z)` for 2× lower gradient variance.
-- **Workload-normalized power baseline**: maintains an exponentially weighted online linear regression `P̂(u) = P_idle + k·u` mapping active CPU fraction `u` to expected Watts. Each candidate is scored by its **residual watts** relative to expected draw at that exact utilization, separating real scheduling gains from user workload fluctuations:
-
-  ```
-  eff_watts = mean_w + (avg_watts − P̂(active_util))
-  loss      = eff_watts
-            + 25·excess² + 4·excess      (when p99 > budget)
-            + 2.5·guard_trips
-            − 0.008·c3_pct
-  ```
-
-- **Safety rejection**: if `p99 > 1.5 × budget` or `guard_trips > 4`, the candidate is immediately rejected, the incumbent is restored in the kernel, and `σ` tightens by 15%.
-
----
-
-## Safety guarantees
-
-- **Zero kernel panics** — runs as a BPF-verified `sched_ext` scheduler, not a kernel module. Exiting (`q` / `Ctrl+C`) or any watchdog trigger immediately hands control back to Linux's stock EEVDF scheduler.
-- **Hard no-throttle guardrail** — enforced in both `select_cpu` and `tick`: exceeding `--lat-budget-us` forces full `cpuperf`, physical-core spread, and minimum slice.
-- **HID input protection** — USB autosuspend automatically skips any USB class `03` (HID) device, so mice, keyboards, and touchpads never lag or disconnect.
-- **Reversible tuning** — original sysfs values are snapshotted to `~/.config/wattdog/sysfs_snapshot.json` (honoring `SUDO_USER` so `wattdog` and `sudo wattdog` share one config dir); `sudo wattdog optimize --restore` restores everything cleanly.
-
----
-
-## Hardware sysfs & radio optimizer
-
-`wattdog optimize` (and one-command `sudo wattdog endurance`) audits and safely tunes:
-
-- CPU scaling governor (all online cores)
-- CPU scaling min frequency floor (`scaling_min_freq` → `cpuinfo_min_freq`, e.g. `1113 MHz → 407 MHz` on `amd-pstate-epp`)
-- CPU Energy-Performance Preference (`EPP`: `balance_power` or `power` in Endurance)
-- CPU Turbo Boost (`cpufreq/boost` / Intel `no_turbo` — disabled in Endurance to eliminate 1.4V/25W spikes)
-- `cpuidle` governor (`menu` → `teo` Timer Events Oriented for deeper/faster C3/C6)
-- ACPI firmware `platform_profile` (`balanced` or `low-power` in Endurance)
-- AMD GPU DPM (`power_dpm_state`: `balanced`/`battery`, `power_dpm_force_performance_level`: `auto`)
-- AMD Panel Adaptive Backlight Management (`panel_power_savings` ABM level 2/3 — saves 0.8–1.8 W on eDP display)
-- Wi-Fi radio power save (`iw dev <iface> set power_save on` — saves 0.8–1.5 W idle)
-- Idle Bluetooth radio soft-block (strictly skips if any BT device is connected — saves 0.3–0.6 W)
-- Automatic >60Hz → 60Hz internal display downshift on battery (Hyprland / wlroots / Sway — no-op on 60Hz-only panels)
-- Vendor-agnostic battery charge thresholds (`wattdog battery --limit 80` across ThinkPad, Framework, ASUS, Dell, IdeaPad, MSI, System76, Tuxedo, etc.)
-- PCIe Active State Power Management (`ASPM`: `powersupersave`)
-- PCI runtime PM (skips host bridges)
-- USB autosuspend (HID devices strictly protected)
-- Kernel NMI watchdog (`0`)
-- HD Audio codec `power_save` & `power_save_controller`
-- VM `laptop_mode` (`5`), `dirty_writeback_centisecs` & `dirty_expire_centisecs`
-- SATA link power management (`ALPM`)
-
-| Command | Effect |
-|---|---|
-| `sudo wattdog endurance` | **Max battery hours**: measures baseline W & projected hours, applies all Endurance tweaks (with rollback snapshot), reports W & hours gained (`--run` also attaches the soft core-parking `sched_ext` NN) |
-| `wattdog optimize [--endurance]` | Print full categorized audit table (`GOOD` / `TUNE` / `HID-SAFE`) |
-| `sudo wattdog optimize --apply [--endurance]` | Snapshot originals, then apply every safe tweak |
-| `sudo wattdog optimize --verify [--endurance]` | Measure baseline watts & hours, apply tweaks, measure again, report delta |
-| `sudo wattdog optimize --restore` | Restore every sysfs & Wi-Fi knob from the snapshot |
-| `wattdog export-systemd [--with-sched] [--endurance]` | Print udev rules + `wattdog-tune.service` (+ optional `wattdog-sched.service`) |
-
----
+- `tui` (the default command) is a four-tab UI: Overview, Cores&NN, Latency, Optimize. It attaches the scheduler when it can.
+- `run` stays attached until Ctrl+C, then drops the scheduler so the stock one takes over.
+- `train` adapts three weight sets on the live machine with a separable CMA-ES search.
+- `bench` runs a few workloads under stock Linux and under wattdog, and prints watts, joules, time, and latency. Results belong to the machine you run it on.
 
 ## Requirements
 
-- Linux **6.12+** with `CONFIG_SCHED_CLASS_EXT=y` (`ls /sys/kernel/sched_ext`)
-- `clang`, `libbpf`, `libelf`, `zlib`
-- Rust toolchain, edition 2024 (Rust 1.85+)
-- `sudo` / `CAP_BPF + CAP_SYS_ADMIN` to attach the in-kernel scheduler and read RAPL energy counters
+To build:
 
-`wattdog diagnose`, `wattdog inspect`, `wattdog optimize` (audit), and `wattdog tui --no-sched` all work **without root** — and automatically read `hwmon` APU/GPU PPT power, CPU/GPU/NVMe temperatures, and fan RPM when available.
+- Rust 1.85 or newer (the crate uses edition 2024). This tree was built with rustc 1.100.1.
+- `clang`, `llvm`, `pkg-config`, and the `libbpf`, `libelf`, and `zlib` development headers.
 
----
+To attach the scheduler:
+
+- A Linux kernel built with sched_ext. The interface arrived in 6.12 (`CONFIG_SCHED_CLASS_EXT`). Check that `/sys/kernel/sched_ext` exists. The examples below were taken on a kernel that prints `6.12` and still has no such directory.
+- Root, or `CAP_BPF`, `CAP_SYS_ADMIN`, and `CAP_PERFMON`.
+
+`diagnose`, `top`, `status`, `inspect`, `battery`, `config`, and an `optimize` audit run without that. Package RAPL watts need root. Without them, power shows up as unavailable.
 
 ## Build
 
-```bash
-# Compiles src/bpf/wattdog.bpf.c automatically via scx_cargo
-cargo build --release
+Debian or Ubuntu packages used for the build below:
 
-# Binary
-./target/release/wattdog --help
+```bash
+sudo apt-get install clang llvm libbpf-dev libelf-dev zlib1g-dev pkg-config
+cargo build --release
+./target/release/wattdog --version
 ```
 
----
+```
+wattdog 0.7.1
+```
+
+`cargo test` builds the same BPF object and runs the unit tests (neural net, latency histogram, config helper). It does not attach a scheduler and it does not write sysfs.
 
 ## Usage
 
-Global flags (usable with any subcommand):
+Commands below use the release binary from this tree.
 
-| Flag | Default | Meaning |
-|---|---|---|
-| `--weights <PATH>` | `~/.config/wattdog/weights.json` | Saved NN weight profile |
-| `--lat-budget-us <US>` | `2000` | p99 scheduling latency budget (hard guardrail) |
-| `--profile <MODE>` | `auto` | Power/latency profile: `auto`, `endurance`, `eco`, `balanced`, `performance` |
-| `--thermal-policy <MODE>` | `balanced` | Independent fan/thermal policy: `balanced` (78°C trim), `silent` (cool-lap ~62°C / 0 RPM), `performance` (full cooling & max clocks) |
-| `--max-temp <°C>` | policy default | Custom CPU temperature ceiling for proportional frequency control |
-| `--guided-dvfs` | `false` | Opt-in direct microsecond in-kernel DVFS (`amd_pstate=guided` / `intel_pstate=passive` + `schedutil`; restored on exit) |
-| `--no-auto-hz` | `false` | Disable automatic >60Hz → 60Hz panel downshift on battery |
+### Help
 
-### Quick start
+`wattdog -h` lists every subcommand. The long form is `wattdog --help`.
 
-```bash
-# 0. One-command MAX BATTERY HOURS mode (measures before/after CPU + BAT0 Watts & hours; 100% reversible)
-sudo ./target/release/wattdog endurance
-sudo ./target/release/wattdog endurance --run --guided-dvfs
+<details>
+<summary><code>./target/release/wattdog -h</code></summary>
 
-# 1. Per-app milliwatt blame & noisy background poller control (no root needed)
-./target/release/wattdog top
-./target/release/wattdog demote <PID>
-./target/release/wattdog undemote <PID>
+```
+In-kernel sched_ext eBPF neural network (20 -> 12x2 gated -> 5, Q10) and a hardware power helper for
+Linux
 
-# 2. Vendor-agnostic battery health & charge-limit manager
-./target/release/wattdog battery
-sudo ./target/release/wattdog battery --limit 80
+Usage: wattdog [OPTIONS] [COMMAND]
 
-# 3. One-shot hardware power, thermal, C-state & sysfs diagnosis (no root needed)
-./target/release/wattdog diagnose
-./target/release/wattdog diagnose --json
+Commands:
+  tui             Launch the interactive 4-tab TUI (attaches in-kernel NN when run with sudo)
+  run             Run the in-kernel sched_ext NN headless (Ctrl+C cleanly returns to stock EEVDF)
+  diagnose        One-shot hardware power, thermal, C-state, and sysfs diagnostic report (no root
+                  needed)
+  top             Rank running processes by estimated milliwatts burned & wakeup chatter (no root
+                  needed)
+  demote          Demote a noisy background PID to nice +19 & SCHED_IDLE to stop C-state wakeups
+  undemote        Restore a demoted PID back to normal priority (nice 0 & SCHED_OTHER)
+  status          Compact single-line power/battery/thermal output for status bars (Waybar,
+                  Quickshell, Polybar, eww)
+  config          Inspect or initialize `~/.config/wattdog/config.json` (app rules, default profile
+                  & fan policy)
+  battery         Inspect battery health, cycles, and manage vendor-agnostic charge thresholds
+  train           Live silicon auto-calibrator: evolves all 3 NN regimes directly on your CPU's RAPL
+                  + p99
+  inspect         Inspect NN weights (saved or prior) across canonical workload regimes (no root
+                  needed)
+  optimize        Audit, safely apply, restore, or A/B verify hardware sysfs & radio power
+                  optimizations
+  endurance       One-command MAX BATTERY HOURS mode: applies all Endurance tweaks (with rollback
+                  snapshot) and measures Watt & hour gains
+  bench           Interleaved A/B benchmark: Stock Linux vs Wattdog In-Kernel NN (Watts, Joules,
+                  EDP, C3%, p99)
+  export-systemd  Print persistent udev rules + systemd unit(s) for safe hardware tuning
+  install         Install wattdog to /usr/local/bin + udev rules + systemd auto-tuning service(s)
+  uninstall       Remove installed wattdog binary, udev rules, and systemd services
+  help            Print this message or the help of the given subcommand(s)
 
-# 4. Status bar widget output (Waybar / Quickshell / Polybar / eww) & app-rule config
-./target/release/wattdog status --waybar
-./target/release/wattdog status --json
-./target/release/wattdog config --init    # customize exempt_apps, quarantine_apps & thermal_policy
-
-# 5. Launch the 4-tab live TUI + attach in-kernel sched_ext NN + 3-regime CMA-ES
-sudo ./target/release/wattdog --thermal-policy silent --max-temp 60
-
-# 5. Install persistently with udev rules + systemd auto AC/Battery daemon
-sudo ./target/release/wattdog install --with-sched --dry-run
-sudo ./target/release/wattdog install --with-sched
-sudo ./target/release/wattdog uninstall --restore
-
-# 6. Auto-calibrate all 3 NN regimes directly on your CPU's RAPL + kernel p99 histograms
-sudo ./target/release/wattdog train --gens 3
-
-# 7. Interleaved A/B benchmarks: Stock Linux vs Pure NN (--nn-only) or Full Closed-Loop NN
-sudo ./target/release/wattdog bench --profile endurance --nn-only --duration 4 --warmup 0 --rounds 2 --markdown
-sudo ./target/release/wattdog bench --profile endurance --duration 4 --warmup 0 --rounds 2 --markdown
+Options:
+      --weights <WEIGHTS>
+          Path to saved NN weight profile JSON
+      --lat-budget-us <LAT_BUDGET_US>
+          Target p99 scheduling latency budget in microseconds (hard no-throttle guardrail)
+          [default: 2000]
+      --profile <PROFILE>
+          Power/latency profile (defaults to config.json or `auto`) [possible values: auto,
+          endurance, eco, balanced, performance]
+      --thermal-policy <THERMAL_POLICY>
+          Thermal / fan policy mode: `balanced` (78°C trim), `silent` (cool-lap ~62°C / 0 RPM), or
+          `performance` (full fan cooling & max clocks) [possible values: balanced, silent,
+          performance]
+      --max-temp <MAX_TEMP>
+          Custom CPU temperature ceiling in °C for proportional frequency control (used in
+          silent/balanced thermal policies)
+      --guided-dvfs
+          Opt-in direct microsecond in-kernel DVFS (switches amd_pstate=guided /
+          intel_pstate=passive + schedutil; restored on exit)
+      --no-auto-hz
+          Disable automatic >60Hz -> 60Hz internal display downshift when on battery
+  -h, --help
+          Print help (see more with '--help')
+  -V, --version
+          Print version
 ```
 
----
+</details>
 
-## 4-Tab TUI
+### What the built-in net would do
 
-| Tab | What it shows |
-|---|---|
-| `1: Overview` | Live Watts (RAPL + `hwmon` + Battery), session Wh, live A/B Watt delta, thermals/fan, scaled power trace, `cpuperf` / dynamic slice / pack-vs-spread gauges, Antithetic CMA-ES convergence & loss curve, Zero-Throttle proof, C-states, and top wakeup offenders |
-| `2: Cores&NN` | **Per-Core Neural Matrix** (live busy dot, CPPC `★` golden-core badges, calibrated $V^2 f$ knee MHz, utilization bar, MHz, `cpuperf`, pack/spread, latency per CPU) + **Live SwiGLU-Q10 Brain X-Ray** (all 20 Q10 input features with live `▲`/`▼` velocity arrows, all 12 SwiGLU bilinear gated pairs `h@gate%`, and all 5 live outputs including `urgency` vdeadline) |
-| `3: Latency` | Live **16-bucket log2 Scheduling Latency Histogram** (`<16µs` .. `512ms`) color-coded against the guardrail budget + rolling p50/p99 traces |
-| `4: Optimize` | Interactive scrollable sysfs table (`↑`/`↓`, `Enter` to apply a single knob, `a` apply all, `r` restore) with full sysfs path & impact detail panel |
+`inspect` needs no privileges. With no saved weights it uses the built-in prior. `PACK` means "keep this on the busy cores." `SPREAD` means "let it run wider." Cluster size follows the CPU count of the machine you run it on (here, 4).
 
-### Keybindings
+```
+$ ./target/release/wattdog inspect
+=== wattdog Q10 Recurrent SwiGLU Neural Scheduler (20 -> 12×2 Gated -> 5 + W_skip, 669 params × 3 regimes) ===
+Source: built-in SwiGLU energy-aware prior (no saved weights yet)
+Profile: AUTO | Thermal: THERM:BAL | cpuperf=[112..1024] | slice=[1.2..22.0ms] | lat_guard=2000µs
+
+Scenario               |   cpuperf |        Routing |   Slice |  Cluster | Urgency | Top Active SwiGLU Pairs (h@gate)
+----------------------------------------------------------------------------------------------------------------------------
+idle-daemon            |  112/1024 |   PACK (+1024) |  11.1ms |  2/4 CPU |    -347 | DeepC3(0.80@95%), PeriodicUI(0.62@100%), SmtCoal(0.22@99%)
+smt-pack-bg            |  112/1024 |   PACK (+1024) |  11.8ms |  2/4 CPU |    -552 | SmtCoal(1.37@98%), PeriodicUI(0.93@100%), DeepC3(0.75@95%)
+hybrid-ecore-bg        |  112/1024 |   PACK (+1024) |  18.0ms |  2/4 CPU |   -1024 | DeepC3(0.68@95%), BgQuar(0.66@98%), PeriodicUI(0.63@88%)
+ipc-pingpong           |  112/1024 |   PACK (+1024) |   1.2ms |  2/4 CPU |   +1024 | IpcLocal(1.70@100%), SmtCoal(1.48@99%), PeriodicUI(1.02@100%)
+nice19-batch           |  136/1024 |    PACK (+868) |  22.0ms |  2/4 CPU |   -1024 | BgQuar(0.59@97%), SmtCoal(0.47@48%), ComputeBst(0.15@19%)
+interactive-ui         | 1024/1024 | SPREAD (-1024) |   1.2ms |  4/4 CPU |   +1024 | UrgentUI(1.21@100%), HighPrio(0.67@100%), DeepC3(0.41@65%)
+load-surge             | 1024/1024 | SPREAD (-1024) |  22.0ms |  4/4 CPU |    +405 | ComputeBst(0.76@94%), ParAllCore(0.66@100%), SurgeReact(0.46@72%)
+parallel-spawn         | 1024/1024 | SPREAD (-1024) |  22.0ms |  4/4 CPU |    -118 | ParAllCore(1.50@92%), ComputeBst(0.84@100%), SurgeReact(0.20@72%)
+sustained-compute      | 1024/1024 | SPREAD (-1024) |  22.0ms |  4/4 CPU |    +592 | ParAllCore(2.62@85%), ComputeBst(1.89@100%), RecurMem(1.09@100%)
+overloaded-contention  | 1024/1024 | SPREAD (-1024) |  22.0ms |  4/4 CPU |   +1024 | ParAllCore(1.76@100%), SurgeReact(1.39@100%), ComputeBst(1.35@100%)
+battery-thermal        |  112/1024 |   PACK (+1024) |  16.3ms |  2/4 CPU |    -270 | SmtCoal(1.02@89%), EcoGate(0.60@75%), DeepC3(0.53@88%)
+```
+
+### Checkup, processes, battery
+
+```
+$ ./target/release/wattdog battery
+No Linux power_supply batteries detected (desktop or VM).
+```
+
+```
+$ ./target/release/wattdog status --json
+{"abm_level":null,"avg_freq_mhz":0.0,"battery_pct":null,"boost":null,"cpu_watts":null,"deep_c_pct":0.0,"epp":"n/a","fan_rpm":null,"governor":"unknown","hours_left":null,"on_battery":false,"platform_watts":null,"sched_ext_active":false,"sched_ext_ops":"","sys_watts":null,"temp_c":null,"watts":null}
+```
+
+`top` still prints a table when it cannot read RAPL. The `5.00 W` in the header is a stand-in for that case. On this sample the process was at 0% CPU, so the milliwatt figure is the wakeup rate times 1.2. Run it again and that rate will move.
+
+```
+$ ./target/release/wattdog top --limit 5 --sample-ms 800
+=== wattdog top: per-app power blame (CPU/SoC: 5.00 W unavailable (run with sudo for RAPL)) ===
+PID      COMMAND                   EST mW    CPU%    WAKE/s  NOTE
+--------------------------------------------------------------------------------------
+1543     node                        67mW    0.0%       56/s
+```
+
+`diagnose` on the same guest. No frequency driver, no package power, idle governor `menu`, and a list of PCI runtime-PM knobs it would tune.
+
+<details>
+<summary><code>./target/release/wattdog diagnose</code></summary>
+
+```
+=== wattdog hardware power diagnosis ===
+CPUs: 4 logical (4 physical cores, 1 LLC) | Avg Freq: 0 MHz | Driver: unknown
+Governor: unknown | EPP: n/a | Boost: n/a | IdleGov: menu | Platform: n/a | Panel ABM: n/a
+Power Draw: unavailable (run with sudo for RAPL)
+
+CPU C-States (C0 active: 100.0%):
+
+Hardware Sysfs Audit: 12 safe tweaks available (0 active HID/BT devices protected)
+  [TUNE PCIe ] PCIe Active State Power Management (ASPM) default -> powersupersave
+  [TUNE KERN ] VM per-CPU stat sync interval (sec)      1 -> 15
+  [TUNE KERN ] VM laptop_mode disk write coalescing     0 -> 5
+  [TUNE KERN ] VM dirty writeback interval (cs)         500 -> 3000
+  [TUNE KERN ] VM dirty page expire (cs)                3000 -> 6000
+  [TUNE PCIe ] PCI runtime PM 0000:00:01.0 (virtio-pci) on -> auto
+  [TUNE PCIe ] PCI runtime PM 0000:00:02.0 (virtio-pci) on -> auto
+  [TUNE PCIe ] PCI runtime PM 0000:00:03.0 (virtio-pci) on -> auto
+  [TUNE PCIe ] PCI runtime PM 0000:00:04.0 (virtio-pci) on -> auto
+  [TUNE PCIe ] PCI runtime PM 0000:00:05.0 (virtio-pci) on -> auto
+  [TUNE PCIe ] PCI runtime PM 0000:00:06.0 (virtio-pci) on -> auto
+  [TUNE PCIe ] PCI runtime PM 0000:00:07.0 (virtio-pci) on -> auto
+
+Boot-Time Ultra-Idle Tips:
+  • Add `pcie_aspm.policy=powersupersave` to kernel cmdline (unlocks BIOS-locked PCIe L1ss deep package C-states, ~0.5-1.5W idle)
+
+Top Wakeup / CPU Processes:
+  PID 1543    node               CPU=  0.0%  CtxSw=    57/s
+```
+
+</details>
+
+### Audit, and a dry-run install
+
+`optimize` with no flags only prints. Nothing was written for the capture below.
+
+<details>
+<summary><code>./target/release/wattdog optimize</code></summary>
+
+```
+STATUS     CAT    KNOB                                         CURRENT          TARGET
+------------------------------------------------------------------------------------------------
+TUNE       PCIe   PCIe Active State Power Management (ASPM)    default          powersupersave
+GOOD       KERN   Kernel NMI watchdog                          0                0
+TUNE       KERN   VM per-CPU stat sync interval (sec)          1                10
+TUNE       KERN   VM laptop_mode disk write coalescing         0                5
+TUNE       KERN   VM dirty writeback interval (cs)             500              1500
+TUNE       KERN   VM dirty page expire (cs)                    3000             6000
+TUNE       PCIe   PCI runtime PM 0000:00:01.0 (virtio-pci)     on               auto
+TUNE       PCIe   PCI runtime PM 0000:00:02.0 (virtio-pci)     on               auto
+TUNE       PCIe   PCI runtime PM 0000:00:03.0 (virtio-pci)     on               auto
+TUNE       PCIe   PCI runtime PM 0000:00:04.0 (virtio-pci)     on               auto
+TUNE       PCIe   PCI runtime PM 0000:00:05.0 (virtio-pci)     on               auto
+TUNE       PCIe   PCI runtime PM 0000:00:06.0 (virtio-pci)     on               auto
+TUNE       PCIe   PCI runtime PM 0000:00:07.0 (virtio-pci)     on               auto
+
+Run `sudo wattdog optimize --apply` (Balanced) or `sudo wattdog endurance` (Max Battery Hours).
+```
+
+</details>
+
+Applying tweaks, `endurance`, `battery --limit`, `demote`, and `install` change the machine. They were not run here. The snapshot path is `~/.config/wattdog/sysfs_snapshot.json` (the invoking user, even under sudo). Roll back with:
+
+```bash
+sudo wattdog optimize --restore
+```
+
+`install --dry-run` only prints the plan:
+
+```
+$ ./target/release/wattdog install --dry-run
+[dry-run] Would copy /workspace/target/release/wattdog -> /usr/local/bin/wattdog
+[dry-run] Would write /etc/udev/rules.d/99-wattdog.rules (677 bytes)
+[dry-run] Would write /etc/systemd/system/wattdog-tune.service
+[dry-run] Would reload udevadm & enable systemd unit(s).
+```
+
+`export-systemd` prints those files without installing them. On this guest the udev section was seven PCI runtime-PM rules, followed by:
+
+```
+# /etc/systemd/system/wattdog-tune.service
+[Unit]
+Description=Wattdog one-shot safe hardware power tuning
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wattdog optimize --apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Add `--with-sched` on either command if you also want a `wattdog-sched.service` that runs `wattdog run` at boot. That service needs a sched_ext kernel.
+
+### When the scheduler cannot attach
+
+```
+$ ./target/release/wattdog run --no-train
+Error: failed to open wattdog sched_ext BPF skeleton
+
+Caused by:
+    sched_ext_ops.dump() missing, kernel too old?
+```
+
+That message is the loader's guess. On this guest `/sys/kernel/sched_ext` was simply not there. `diagnose` and the other userspace commands still work.
+
+Once the sysfs directory exists, the scheduler commands are:
+
+```bash
+sudo ./target/release/wattdog                  # TUI, attaches if it can
+sudo ./target/release/wattdog run              # headless, Ctrl+C detaches
+sudo ./target/release/wattdog train --gens 2   # default is 2 generations per regime
+sudo ./target/release/wattdog bench --rounds 2
+```
+
+`train` wants a real power source, usually RAPL as root. If watts are missing, that path uses 5 W as a stand-in, and the search is then scoring a placeholder.
+
+## The scheduler
+
+The BPF program is a sched_ext scheduler. On a scheduling decision it builds 20 fixed-point inputs (utilization, queue depth, wake rate, recent latency, whether the SMT sibling is busy, priority, and a per-task value carried across wakeups, among others). A small network turns those into five outputs:
+
+| Output | What it steers |
+| --- | --- |
+| performance | `cpuperf` target for `scx_bpf_cpuperf_set`, when the kernel honors it |
+| pack or spread | keep the task on the busy set, or let it run wider |
+| timeslice | how long it runs before the scheduler looks again |
+| cluster width | how many cores stay in the active set |
+| urgency | a virtual-deadline nudge, earlier for interactive work and later for background |
+
+There are 669 weights, and three copies of them: idle (under 12% of CPUs active), mixed (under 48%), and compute. The live set switches after the new regime shows up on two samples in a row, so a brief blip does not throw the weights away.
+
+If the recent wakeup latency climbs past the budget (`--lat-budget-us`, default 2000), the scheduler stops packing, opens the core set, and asks for full performance until things calm down. Quitting the TUI or `run` unloads the scheduler.
+
+`wattdog bench` is the comparison tool. Run it where the scheduler can attach, and keep the numbers with the machine name and the command.
+
+## The TUI
+
+Running `wattdog` with no subcommand opens the TUI. It was not launched for this README (this guest cannot attach sched_ext, and the UI takes over the terminal). The keys it handles:
 
 | Key | Action |
-|---|---|
-| `1`–`4`, `Tab` / `Shift+Tab` | Switch views |
-| `p` | Cycle live power profile (`AUTO` / `ECO` / `BALANCED` / `PERF`) |
-| `t` | Pause/resume online Antithetic CMA-ES training (pausing locks best weights) |
-| `n` | Toggle in-kernel NN on/off (automatically tracks live A/B average Watts) |
-| `[` / `]` | Tighten or relax the hard latency guardrail budget live (`±250 µs`) |
-| `↑`/`↓` (`j`/`k`), `Enter` | Select and apply a single knob in the Optimize tab |
-| `a` / `r` | Apply all safe hardware sysfs tweaks / Restore snapshot |
-| `s` / `R` | Save best NN weights / Reset weights & CMA-ES to built-in prior |
-| `?` | Toggle keybinding help overlay |
-| `q` / `Ctrl+C` | Quit and cleanly detach `sched_ext` back to stock EEVDF |
+| --- | --- |
+| `1` `2` `3` `4`, Tab | Overview, Cores&NN, Latency, Optimize |
+| `p` | Cycle the power profile |
+| `f` | Cycle the thermal policy |
+| `[` `]` | Tighten or relax the latency budget by 250 µs |
+| `t` | Pause or resume online training, when the scheduler is attached |
+| `n` | Toggle the in-kernel net, when it is attached |
+| `d` / `u` | Demote the top process, or undo the last demote |
+| `a` / `r` | Apply the safe tweaks, or restore the snapshot |
+| `e` | Apply the endurance tweak set |
+| `s` / `R` | Save weights, or reset them to the built-in prior |
+| `?` | Help overlay |
+| `q` | Quit and detach |
 
----
+`wattdog tui --no-sched` stays in the UI without loading the scheduler. `tui --no-train` keeps the current weights instead of adapting them.
 
-## Benchmarking
+## Configuration
 
-`wattdog bench` runs 5 workloads across interleaved Stock ↔ Wattdog rounds (`--rounds N` alternates order to cancel thermal drift) and reports Watts, Total Joules, Wall Time, **Energy-Delay Product (EDP = Joules × Wall Time)**, Deep-C %, p99 latency, and kernel NN counters:
+Globals you can pass with any subcommand:
 
-| Workload | What it stresses |
-|---|---|
-| `idle` | Package C-state residency and background wakeups |
-| `interactive-burst` | Timer/wakeup scheduling jitter (p99 overshoot latency) |
-| `ipc-pingpong` | Synchronous thread-to-thread wakeup latency (compositor / audio pattern) |
-| `compute-fixed` | Fixed parallel compute → real wall time, Joules, and EDP |
-| `mixed-bg+ui` | Background batch load + foreground interactive latency probe |
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--profile` | `auto`, or the file | `auto`, `endurance`, `eco`, `balanced`, `performance` |
+| `--thermal-policy` | `balanced`, or the file | `balanced` trims above 78°C, `silent` targets 62°C, `performance` does not add a temperature cap |
+| `--max-temp` | unset | Overrides that ceiling, in °C |
+| `--lat-budget-us` | `2000` | Latency guardrail, in microseconds |
+| `--guided-dvfs` | off | Opt in to the pstate and schedutil switch described below |
+| `--no-auto-hz` | off | Skip the 60 Hz panel drop |
+| `--weights` | `~/.config/wattdog/weights.json` | Saved network profile |
 
-Supports `--nn-only` (disables `DynamicDvfsController` for a 100% pure in-kernel scheduler A/B test with zero sysfs writes), `--markdown`, `--json`, `--rounds`, `--cooldown`, and `--save-weights`.
+`auto` uses the same in-kernel performance bounds as `balanced`. On battery it raises the power-pressure hint. If the machine has more than 4 CPUs, it also caps how many cores stay active. `endurance` and `eco` pull the floor down and lengthen slices. `performance` raises the floor and tightens the latency budget.
 
-### Measured results (ThinkPad · AMD Ryzen 7 PRO 5850U · 16 CPUs · Linux 7.2 · 2-round interleaved RAPL pkg)
+While the scheduler is attached, a userspace loop also writes a few sysfs knobs (energy-performance preference, boost, platform profile, and the ones it can see for the panel and GPU) and puts the previous values back on exit. In that loop, `auto` on battery follows the endurance targets, and `auto` on AC follows balanced. `--guided-dvfs` is a separate opt-in on top of this: it switches AMD `amd_pstate` to `guided`, or Intel `intel_pstate` to `passive`, then selects `schedutil` when that governor exists.
 
-#### 1. Pure In-Kernel Recurrent SwiGLU-Q10 NN v7.1 (`--nn-only` — ZERO sysfs / governor / boost changes!)
+On battery, or on AC with the endurance profile, that loop can drop an internal eDP panel to 60 Hz. It only knows how to do that through Hyprland (`hyprctl`) or Sway/wlroots (`wlr-randr`), and it restores the previous mode on exit. `--no-auto-hz` skips the attempt. With the endurance profile, on battery or on AC, it can also turn Hyprland blur off until exit.
 
-Trained in ~45 s with `sudo wattdog train --profile endurance --gens 3`, then benchmarked with `sudo wattdog bench --nn-only --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown` (**exact same clocks, boost, governor, EPP, and platform profile** on Stock Linux EEVDF and Wattdog):
+Create a config file (this example points `HOME` at a throwaway directory):
 
-**On AC (full 26 W TDP — Pure Compute beats Stock on BOTH Speed (-0.9%) AND Energy (-9.4% / -10.3% EDP / +33.3 pp Deep-C3)!):**
-
-| Workload | Stock EEVDF | Recurrent SwiGLU v7 | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ |
-|---|---:|---:|---:|---:|---:|---:|
-| `idle` | 10.16 W | **9.28 W** | **-8.7%** | +0.0% | **-8.7%** | **+18.7 pp** |
-| `interactive-burst` | 12.88 W | **7.78 W** | **-39.6%** | +0.0% | **-39.6%** | **+29.0 pp** |
-| `ipc-pingpong` | 9.33 W | **6.40 W** | **-31.4%** | -0.0% | **-31.4%** | **+20.8 pp** |
-| `compute-fixed` | 28.10 W | **25.70 W** | **-9.4%** | **-0.9% faster** | **-10.3%** | **+33.3 pp** |
-| `mixed-bg+ui` | 7.96 W | 8.18 W | +2.7% | -0.0% | +2.7% | **+11.3 pp** |
-
-> Kernel NN fast-path: `inferences=154,519` · `cache_hits=79,718` (30 ns) · `tick_skips=8,230` · `ipc_coloc=29,654` · `parked=201,037` (on quiet AC desktop, pure NN also cuts `interactive-burst` p99 `556 → 106 µs (-80.9%)` and `mixed-bg+ui` p99 `504 → 77 µs (-84.7%)`).
-
-**On Battery (11 W low-power TDP — Pure NN v7.1 `--nn-only`, ZERO sysfs/DVFS changes):**
-
-| Workload | Stock EEVDF | Pure NN v7.1 | Energy Δ | Deep-C3 Δ | p99 Latency |
-|---|---:|---:|---:|---:|---:|
-| `interactive-burst` | 3.41 W | 3.72 W | +9.2% | **+0.8 pp** | **423 → 378 µs (-10.6%)** |
-| `ipc-pingpong` | 3.55 W | **3.34 W** | **-6.1%** | **+14.9 pp** | **163 → 96 µs (-41.1%)** |
-| `compute-fixed` | 12.23 W | **12.11 W** | **-0.6%** | -1.1 pp | 0 → 0 µs (`-0.3% EDP`) |
-| `mixed-bg+ui` | 3.68 W | **3.19 W** | **-13.3%** | **+2.2 pp** | **449 → 273 µs (-39.2%)** |
-
-> Quiet-round battery `idle` measured **3.04 W vs 3.09 W** (`88.2% vs 81.1%` Deep-C3); `avg_cluster=3.3 CPUs`.
-
-#### 2. Closed-Loop Neural Wattdog — Endurance (Recurrent SwiGLU v7.1 + Auto-Calibrated $V^2 f$ Knee & Golden-Core Turbo)
-
-`sudo wattdog bench --profile endurance --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown`
-
-**On Battery (11 W low-power TDP — 5/5 Clean Energy Sweep, 99.991% Pure Neural Control `guard=23`, Whole-Laptop `BAT0` `6.37–6.95 W`):**
-
-| Workload | Stock CPU / Sys | Endurance CPU / Sys | Energy Δ | Deep-C3 Δ | p99 Latency |
-|---|---:|---:|---:|---:|---:|
-| `idle` | 3.28 W / 7.41 W | **2.78 W / 6.44 W** | **-15.2%** | **+1.5 pp** | 0 → 0 µs |
-| `interactive-burst` | 3.51 W / 7.32 W | **2.90 W / 6.42 W** | **-17.4%** | -0.8 pp | **464 → 388 µs (-16.4%)** |
-| `ipc-pingpong` | 3.61 W / 7.31 W | **2.92 W / 6.40 W** | **-19.0%** | **+8.2 pp** | 162 → 165 µs (parity!) |
-| `compute-fixed` | 12.26 W / 7.54 W | **7.48 W / 6.78 W** | **-15.0% (-39% W)** | **+4.6 pp** | 0 → 0 µs |
-| `mixed-bg+ui` | 3.63 W / 8.09 W | **2.93 W / 6.95 W** | **-19.5%** | **+2.7 pp** | **482 → 288 µs (-40.2%)** |
-
-> Kernel NN fast-path (`Endurance` battery): `inferences=249,524` · `cache_hits=104,171` · `tick_skips=20,238` · `ipc_coloc=46,904` · `parked=297,200` · **`guard=23` (150× drop from 3,471 — 99.991% pure neural)** · `avg_cluster=3.2 CPUs`.
-
-**On AC (full 26 W TDP — 5/5 Clean Sweep on Energy, EDP, and Deep-C3):**
-
-| Workload | Stock Linux | Wattdog Endurance | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ |
-|---|---:|---:|---:|---:|---:|---:|
-| `idle` | 7.23 W | **5.65 W** | **-21.8%** | +0.0% | **-21.8%** | **+6.7 pp** |
-| `interactive-burst` | 9.20 W | **6.55 W** | **-28.8%** | +0.0% | **-28.8%** | **+9.8 pp** |
-| `ipc-pingpong` | 10.95 W | **5.28 W** | **-51.8%** | +0.0% | **-51.8%** | **+19.2 pp** |
-| `compute-fixed` | 27.82 W | **16.54 W** | **-27.6% (-40.5% W)** | +23.8% | **-10.8%** | **+14.1 pp** |
-| `mixed-bg+ui` | 9.44 W | **7.30 W** | **-22.7%** | -0.0% | **-22.7%** | **+5.3 pp** |
-
-> Auto-calibrated Silicon $V^2 f$ Knee Sweep proved on live RAPL (both AC and Battery) that capping multi-core compute at the silicon knee (`82%`, 3.6 GHz) runs **faster** (`0.43 s` vs `0.45 s` AC; `0.70 s` vs `0.71 s` battery) with **lower Joules** and **better EDP** than uncapped `100%` (4.5 GHz) turbo, slashing Endurance compute wall-time overhead (`+52.8% → +23.8%`, `1.22 s` in round 2) while hitting **-10.8% EDP**!
-
-#### 3. Closed-Loop Neural Wattdog — Balanced (Faster compute + massive light/mixed savings)
-
-`sudo wattdog bench --profile balanced --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown`:
-
-| Workload | Stock Linux | Wattdog Balanced | Energy Δ | Wall Time Δ | EDP Δ | Deep-C3 Δ | p99 Latency |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `idle` | 3.01 W | **2.74 W** | **-8.9%** | -0.0% | **-8.9%** | **+8.1 pp** | 0 → 0 µs |
-| `interactive-burst` | 3.31 W | **2.77 W** | **-16.2%** | -0.0% | **-16.3%** | **+8.0 pp** | **481 → 348 µs (-27.7%)** |
-| `ipc-pingpong` | 3.51 W | **2.73 W** | **-22.2%** | -0.0% | **-22.2%** | **+10.7 pp** | **132 → 73 µs (-44.7%)** |
-| `compute-fixed` | 10.86 W | 12.85 W | +15.6% | **-2.3% faster** | +12.9% | **+18.5 pp** | 0 → 0 µs |
-| `mixed-bg+ui` | 3.97 W | **2.83 W** | **-28.7%** | +0.0% | **-28.6%** | **+11.1 pp** | **416 → 345 µs (-17.1%)** |
-
----
-
-## Files & persistence
-
-| Path | Contents |
-|---|---|
-| `~/.config/wattdog/weights.json` | Best `20→12×2(SwiGLU)→5+skip` Recurrent NN profile (version 7, generation, best loss, 3-regime weights, calibrated $V^2 f$ knee). Loaded on startup, saved on `s` / `Ctrl+C` / `wattdog train` |
-| `~/.config/wattdog/sysfs_snapshot.json` | Original sysfs values for atomic rollback |
-
-`SUDO_USER` is resolved automatically so `wattdog` and `sudo wattdog` share the same `~/.config/wattdog/` directory. Delete `weights.json` (or press `R` in the TUI) to return to the built-in energy-aware prior.
-
----
-
-## Architecture layout
-
-- `src/bpf/intf.h` — Shared C/Rust ABI structs (`wattdog_nn_weights`, `wattdog_cpu_topo`, `wattdog_nn_ctrl`, `wattdog_cpu_stats`, `wattdog_pid_stats`)
-- `src/bpf/wattdog.bpf.c` — In-kernel `sched_ext` eBPF scheduler, modular `BTF_FUNC_GLOBAL` Recurrent SwiGLU-Q10 NN (`20→12×2→5+skip`, `dot20_q10`), Learned Neural Virtual Deadlines (`out[4]: urgency`), 30 ns decision cache, per-CPU scratchpad, per-LLC Dual-Tier DSQs with cross-LLC work stealing, Warm-Core Anchor, Zero-IPI Sync IPC Handoff, Direct `SCX_DSQ_LOCAL_ON` & Instant SMT Escape, Adaptive Tick-Stride Bypass, latency histogram, and NN X-ray telemetry
-- `src/nn.rs` — Q10 quantization, bit-exact Rust Recurrent SwiGLU-Q10 mirror (`infer_detailed`), 12-pair bilinear gated energy-aware prior, power profiles, online linear workload baseline, and Paired-Antithetic Two-Stage EDP-Aware 3-regime Separable CMA-ES
-- `src/scheduler.rs` — `scx_utils` BPF loader, LLC/SMT/capacity topology mapper, double-buffered atomic weight hot-swapper, live control updater, and per-CPU/histogram/PID reader
-- `src/telemetry.rs` — Multi-source power reader (RAPL + Battery + `hwmon` PPT), thermals/fan RPM, per-CPU frequencies & C-states, topology discovery, and `/proc` fallback
-- `src/optimize.rs` — Categorized hardware sysfs auditor, HID-safe optimizer (single & batch apply), snapshot/rollback, and systemd/udev exporter
-- `src/bench.rs` — Interleaved A/B benchmark suite with EDP, IPC ping-pong, Markdown & JSON export
-- `src/tui.rs` — 4-tab `ratatui` systems instrument panel
-- `src/main.rs` — CLI (`clap`), headless run loop, and NN inspector
-
----
-
-## Troubleshooting
-
-- **"sched_ext not supported" / attach fails** — check `ls /sys/kernel/sched_ext` and ensure `CONFIG_SCHED_CLASS_EXT=y` (Linux 6.12+).
-- **Verifier error on load** — ensure a recent `clang`/LLVM and `libbpf`/`libelf`/`zlib` dev headers are installed, then rebuild.
-- **Power draw shows hwmon or unavailable** — RAPL requires root (`sudo`). Without root, `wattdog` falls back to battery discharge or `hwmon` APU/GPU power (`amdgpu PPT`, `zenpower`, etc.) when available.
-- **Mouse/keyboard lag after optimizing** — `wattdog` never autosuspends HID devices; run `sudo wattdog optimize --restore` to revert all sysfs changes instantly.
-- **Machine feels sluggish while training** — lower `--lat-budget-us` (or press `[` live in the TUI) or switch profile (`p`) to `BALANCED`/`PERF`.
-
----
-
-## Development
-
-```bash
-# Unit tests (prior regime checks, workload power model, non-stationary CMA-ES, percentiles)
-cargo test
-
-# Type-check & release build (BPF skeleton compiled automatically via scx_cargo)
-cargo build --release
+```
+$ HOME=/tmp/wattdog-demo-home ./target/release/wattdog config --init
+Wrote default config -> /tmp/wattdog-demo-home/.config/wattdog/config.json
 ```
 
-Contributions are welcome via [github.com/frogscooper/wattdog](https://github.com/frogscooper/wattdog).
+<details>
+<summary>Default <code>config.json</code> from that command</summary>
 
----
+```json
+{
+  "profile": "auto",
+  "thermal_policy": "balanced",
+  "max_temp_c": null,
+  "lat_budget_us": 2000,
+  "guided_dvfs": false,
+  "auto_hz": true,
+  "auto_boost_heavy_apps": true,
+  "exempt_apps": [
+    "mpv",
+    "obs",
+    "steam",
+    "gamescope",
+    "wine",
+    "proton",
+    "blender",
+    "ffmpeg",
+    "Hyprland",
+    "sway",
+    "kwin_wayland",
+    "gnome-shell",
+    "pipewire",
+    "pipewire-pulse"
+  ],
+  "quarantine_apps": [
+    "discord",
+    "slack",
+    "teams",
+    "spotify",
+    "telegram",
+    "element",
+    "signal-desktop"
+  ],
+  "heavy_boost_apps": [
+    "gamescope",
+    "wine64-preloader",
+    "wineserver",
+    "proton",
+    "blender",
+    "ffmpeg",
+    "rustc",
+    "cc1plus",
+    "clang",
+    "kdenlive",
+    "obs"
+  ]
+}
+```
+
+</details>
+
+Names in those lists are matched as prefixes of `/proc/<pid>/comm`, ignoring case.
+
+- `exempt_apps` are marked exempt while the scheduler is attached, so they are not treated as background pollers.
+- `quarantine_apps` are marked quarantined, and their threads get a 25 ms timer slack for the time the scheduler is up. Slack is restored on the way out.
+- `heavy_boost_apps`, when `auto_boost_heavy_apps` is true and the profile is `auto` or `eco`, temporarily uses `balanced` on battery and `performance` on AC while one of those names is running.
+
+The file's `lat_budget_us` is stored and printed by `wattdog config`. The running commands take the budget from `--lat-budget-us` instead. Profile, thermal policy, `max_temp_c`, `guided_dvfs`, and `auto_hz` do come from the file when you do not pass the matching flag.
+
+`sudo` still uses your own config directory: if `SUDO_USER` is set, wattdog looks up that user's home.
+
+## Contributing
+
+Bugs, small fixes, and careful scheduler patches are welcome. `cargo test` is the check to run before a pull request. There is a short guide in [CONTRIBUTING.md](CONTRIBUTING.md), and issue templates under `.github/` if you would rather start with a report than a patch.
+
+GitHub Actions runs `cargo build` and `cargo test` on pull requests. The BPF object is built as part of that, so the runner installs `clang`, `llvm`, and `libbpf`.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0. The BPF kernel code in `src/bpf/wattdog.bpf.c` is GPL-2.0 as required by Linux kernel `sched_ext` kfuncs.
+The userspace program and docs are [MIT](LICENSE), copyright frogscooper.
+
+`src/bpf/wattdog.bpf.c` is GPL-2.0. The kernel requires a GPL-compatible license on a sched_ext program that calls its helpers. That file carries its own SPDX header, and the loaded program advertises `GPL`.

@@ -110,7 +110,7 @@ impl WorkloadRegime {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerProfile {
-    /// Adapts automatically: Endurance/Eco on battery, Balanced on AC.
+    /// Higher power pressure on battery. Caps active cores only above 4 CPUs. Balanced bounds on AC.
     Auto,
     /// Maximum battery hours: tight neural cluster, silicon V/f sweet-spot, EPP=power, low-power EC, ABM=3.
     Endurance,
