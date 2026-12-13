@@ -43,7 +43,7 @@ use crate::tui::{run_tui, TuiOptions};
 #[command(
     name = "wattdog",
     version,
-    about = "In-kernel sched_ext eBPF neural network (10->16->3 Q10) + hardware power profiler & optimizer"
+    about = "In-kernel sched_ext eBPF neural network (20 -> 12x2 gated -> 5, Q10) and a hardware power helper for Linux"
 )]
 struct Cli {
     /// Path to saved NN weight profile JSON
@@ -635,7 +635,7 @@ fn main() -> Result<()> {
                 .max(1.0);
 
             println!(
-                "=== wattdog top — per-app power blame (CPU/SoC: {:.2} W {}{}) ===",
+                "=== wattdog top: per-app power blame (CPU/SoC: {:.2} W {}{}) ===",
                 cpu_w,
                 hw.primary_source,
                 hw.system_watts
