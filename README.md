@@ -13,6 +13,7 @@ wattdog is a small Linux watchdog for watts. It shows how the machine is ticking
 On a kernel with [sched_ext](https://github.com/sched-ext/scx), the same program can also run a tiny fixed-point neural net inside the CPU scheduler. It packs quiet work onto fewer cores, and it steps aside when you quit.
 
 [![MIT license](https://img.shields.io/badge/license-MIT-22c55e)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/frogscooper/wattdog/ci.yml)](https://github.com/frogscooper/wattdog/actions/workflows/ci.yml)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Linux sched_ext](https://img.shields.io/badge/linux-sched__ext-2f81f7)](https://github.com/sched-ext/scx)
 [![GitHub stars](https://img.shields.io/github/stars/frogscooper/wattdog)](https://github.com/frogscooper/wattdog/stargazers)
@@ -458,7 +459,7 @@ The file's `lat_budget_us` is stored and printed by `wattdog config`. The runnin
 
 Bugs, small fixes, and careful scheduler patches are welcome. `cargo test` is the check to run before a pull request. There is a short guide in [CONTRIBUTING.md](CONTRIBUTING.md), and issue templates under `.github/` if you would rather start with a report than a patch.
 
-GitHub Actions runs `cargo build` and `cargo test` on pull requests. The BPF object is built as part of that, so the runner installs `clang`, `llvm`, and `libbpf`.
+GitHub Actions runs `cargo build` and `cargo test` on pull requests. The BPF object is built as part of that, so the runner installs `clang`, `llvm`, and `libbpf`. The CI badge above tracks that workflow.
 
 ## License
 
