@@ -3,8 +3,9 @@ name = "wattdog"
 version = "0.7.1"
 edition = "2024"
 description = "An in-kernel eBPF neural network (sched_ext) + hardware power profiler & optimizer for Linux"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/frogscooper/wattdog"
+readme = "README.md"
 keywords = ["linux", "ebpf", "sched_ext", "power", "neural-network"]
 categories = ["command-line-utilities", "hardware-support", "os::linux-apis"]
 
