@@ -90,57 +90,54 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
     // 1. CPU scaling governor
     if let Some(avail) =
         read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors")
+        && avail.split_whitespace().any(|g| g == "powersave")
     {
-        if avail.split_whitespace().any(|g| g == "powersave") {
-            let cur = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-                .unwrap_or_default();
-            tweaks.push(HardwareTweak {
-                id: "cpu-governor".into(),
-                category: TweakCategory::Cpu,
-                label: "CPU scaling governor (all cores)".into(),
-                path: PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-                is_optimal: cur == "powersave" || cur == "schedutil",
-                current: cur,
-                target: "powersave".into(),
-                safe: true,
-                note: "Unlocks hardware EPP & dynamic frequency scaling without capping boost"
-                    .into(),
-            });
-        }
+        let cur = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+            .unwrap_or_default();
+        tweaks.push(HardwareTweak {
+            id: "cpu-governor".into(),
+            category: TweakCategory::Cpu,
+            label: "CPU scaling governor (all cores)".into(),
+            path: PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+            is_optimal: cur == "powersave" || cur == "schedutil",
+            current: cur,
+            target: "powersave".into(),
+            safe: true,
+            note: "Unlocks hardware EPP & dynamic frequency scaling without capping boost".into(),
+        });
     }
 
     // 2. CPU Scaling Min Frequency (on amd-pstate-epp, often pinned to ~1113 MHz instead of 407 MHz!)
     if let (Some(cur_s), Some(hw_min_s)) = (
         read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"),
         read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq"),
-    ) {
-        if let (Ok(cur), Ok(hw_min)) = (cur_s.parse::<u64>(), hw_min_s.parse::<u64>()) {
-            if hw_min > 0 && cur > hw_min + 50_000 {
-                tweaks.push(HardwareTweak {
-                    id: "cpu-min-freq".into(),
-                    category: TweakCategory::Cpu,
-                    label: "CPU min frequency floor (all cores)".into(),
-                    path: PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"),
-                    is_optimal: cur <= hw_min + 50_000,
-                    current: format!("{} MHz", cur / 1000),
-                    target: format!("{} MHz", hw_min / 1000),
-                    safe: true,
-                    note: "Unlocks lowest hardware P-state (~400 MHz) for lower idle/light voltage"
-                        .into(),
-                });
-            } else {
-                tweaks.push(HardwareTweak {
-                    id: "cpu-min-freq".into(),
-                    category: TweakCategory::Cpu,
-                    label: "CPU min frequency floor (all cores)".into(),
-                    path: PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"),
-                    is_optimal: true,
-                    current: format!("{} MHz", cur / 1000),
-                    target: format!("{} MHz", hw_min / 1000),
-                    safe: true,
-                    note: "Lowest hardware idle frequency floor already active".into(),
-                });
-            }
+    ) && let (Ok(cur), Ok(hw_min)) = (cur_s.parse::<u64>(), hw_min_s.parse::<u64>())
+    {
+        if hw_min > 0 && cur > hw_min + 50_000 {
+            tweaks.push(HardwareTweak {
+                id: "cpu-min-freq".into(),
+                category: TweakCategory::Cpu,
+                label: "CPU min frequency floor (all cores)".into(),
+                path: PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"),
+                is_optimal: cur <= hw_min + 50_000,
+                current: format!("{} MHz", cur / 1000),
+                target: format!("{} MHz", hw_min / 1000),
+                safe: true,
+                note: "Unlocks lowest hardware P-state (~400 MHz) for lower idle/light voltage"
+                    .into(),
+            });
+        } else {
+            tweaks.push(HardwareTweak {
+                id: "cpu-min-freq".into(),
+                category: TweakCategory::Cpu,
+                label: "CPU min frequency floor (all cores)".into(),
+                path: PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"),
+                is_optimal: true,
+                current: format!("{} MHz", cur / 1000),
+                target: format!("{} MHz", hw_min / 1000),
+                safe: true,
+                note: "Lowest hardware idle frequency floor already active".into(),
+            });
         }
     }
 
@@ -236,8 +233,9 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
             current: if boost_on { "on".into() } else { "off".into() },
             target: if endurance { "off".into() } else { "on".into() },
             safe: true,
-            note: "Disabling turbo in Endurance cuts high-voltage spikes for hours of extra battery"
-                .into(),
+            note:
+                "Disabling turbo in Endurance cuts high-voltage spikes for hours of extra battery"
+                    .into(),
         });
     }
 
@@ -246,21 +244,20 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
     if let (Some(cur), Some(avail)) = (
         read_trimmed(idle_gov_path.to_string_lossy().as_ref()),
         read_trimmed("/sys/devices/system/cpu/cpuidle/available_governors"),
-    ) {
-        if avail.split_whitespace().any(|g| g == "teo") {
-            tweaks.push(HardwareTweak {
-                id: "cpuidle-governor".into(),
-                category: TweakCategory::Cpu,
-                label: "CPU idle C-state governor".into(),
-                path: idle_gov_path,
-                is_optimal: cur == "teo",
-                current: cur,
-                target: "teo".into(),
-                safe: true,
-                note: "Timer Events Oriented governor enters deep C3/C6 faster on tickless laptops"
-                    .into(),
-            });
-        }
+    ) && avail.split_whitespace().any(|g| g == "teo")
+    {
+        tweaks.push(HardwareTweak {
+            id: "cpuidle-governor".into(),
+            category: TweakCategory::Cpu,
+            label: "CPU idle C-state governor".into(),
+            path: idle_gov_path,
+            is_optimal: cur == "teo",
+            current: cur,
+            target: "teo".into(),
+            safe: true,
+            note: "Timer Events Oriented governor enters deep C3/C6 faster on tickless laptops"
+                .into(),
+        });
     }
 
     // 6. ACPI platform profile (ThinkPad, Framework, Dell, Lenovo, HP, ASUS)
@@ -371,28 +368,25 @@ pub fn audit_hardware_for_mode(mode: OptimizeMode) -> Vec<HardwareTweak> {
                 // Intel i915 iGPU boost frequency cap in Endurance mode (vendor-agnostic)
                 let i915_boost = item.join("gt_boost_freq_mhz");
                 let i915_rp1 = item.join("gt_RP1_freq_mhz");
-                if endurance {
-                    if let (Some(cur_s), Some(rp1_s)) = (
+                if endurance
+                    && let (Some(cur_s), Some(rp1_s)) = (
                         read_trimmed(i915_boost.to_string_lossy().as_ref()),
                         read_trimmed(i915_rp1.to_string_lossy().as_ref()),
-                    ) {
-                        if let (Ok(cur_n), Ok(rp1_n)) = (cur_s.parse::<u64>(), rp1_s.parse::<u64>()) {
-                            if rp1_n > 0 {
-                                tweaks.push(HardwareTweak {
-                                    id: format!("gpu-i915-boost-{name}"),
-                                    category: TweakCategory::Gpu,
-                                    label: format!("Intel iGPU boost freq cap ({name})"),
-                                    path: i915_boost,
-                                    is_optimal: cur_n <= rp1_n,
-                                    current: format!("{cur_n} MHz"),
-                                    target: format!("{rp1_n} MHz"),
-                                    safe: true,
-                                    note: "Caps Intel iGPU idle boost spikes to efficient RP1 frequency"
-                                        .into(),
-                                });
-                            }
-                        }
-                    }
+                    )
+                    && let (Ok(cur_n), Ok(rp1_n)) = (cur_s.parse::<u64>(), rp1_s.parse::<u64>())
+                    && rp1_n > 0
+                {
+                    tweaks.push(HardwareTweak {
+                        id: format!("gpu-i915-boost-{name}"),
+                        category: TweakCategory::Gpu,
+                        label: format!("Intel iGPU boost freq cap ({name})"),
+                        path: i915_boost,
+                        is_optimal: cur_n <= rp1_n,
+                        current: format!("{cur_n} MHz"),
+                        target: format!("{rp1_n} MHz"),
+                        safe: true,
+                        note: "Caps Intel iGPU idle boost spikes to efficient RP1 frequency".into(),
+                    });
                 }
             } else if name.contains("eDP") {
                 let abm_path = item.join("amdgpu/panel_power_savings");
@@ -780,8 +774,12 @@ fn detect_all_bluetooth_rfkills() -> Vec<(PathBuf, String, bool)> {
             continue;
         };
         let hard_val = read_trimmed(p.join("hard").to_string_lossy().as_ref()).unwrap_or_default();
-        let name = read_trimmed(p.join("name").to_string_lossy().as_ref())
-            .unwrap_or_else(|| p.file_name().unwrap_or_default().to_string_lossy().to_string());
+        let name = read_trimmed(p.join("name").to_string_lossy().as_ref()).unwrap_or_else(|| {
+            p.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
         let is_blocked = soft_val == "1" || hard_val == "1";
         out.push((soft_path, name, is_blocked));
     }
@@ -803,24 +801,22 @@ fn bluetooth_has_connected_devices() -> bool {
     if let Ok(out) = Command::new("bluetoothctl")
         .args(["devices", "Connected"])
         .output()
+        && out.status.success()
     {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if text.lines().any(|l| l.trim_start().starts_with("Device ")) {
-                return true;
-            }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.lines().any(|l| l.trim_start().starts_with("Device ")) {
+            return true;
         }
     }
     false
 }
 
 fn load_or_empty_snapshot(snapshot_path: &Path) -> TweakSnapshot {
-    if snapshot_path.exists() {
-        if let Ok(text) = fs::read_to_string(snapshot_path) {
-            if let Ok(snap) = serde_json::from_str::<TweakSnapshot>(&text) {
-                return snap;
-            }
-        }
+    if snapshot_path.exists()
+        && let Ok(text) = fs::read_to_string(snapshot_path)
+        && let Ok(snap) = serde_json::from_str::<TweakSnapshot>(&text)
+    {
+        return snap;
     }
     TweakSnapshot {
         values: BTreeMap::new(),
@@ -994,7 +990,10 @@ fn write_all_cpus_min_freq(snapshot: &mut TweakSnapshot) -> Result<(), String> {
 /// Apply a single selected safe tweak after recording its original value in the snapshot.
 pub fn apply_single_tweak(tw: &HardwareTweak, snapshot_path: &Path) -> Result<()> {
     if !tw.safe {
-        anyhow::bail!("refusing to apply protected HID device tweak ({})", tw.label);
+        anyhow::bail!(
+            "refusing to apply protected HID device tweak ({})",
+            tw.label
+        );
     }
     let mut snapshot = load_or_empty_snapshot(snapshot_path);
     apply_one_internal(tw, &mut snapshot).map_err(|e| anyhow::anyhow!(e))?;
@@ -1046,14 +1045,15 @@ pub fn park_smt_siblings(snapshot_path: &Path) -> Result<usize> {
         // Offline only the higher-numbered sibling of each SMT pair (never CPU 0!)
         if t.smt_sibling >= 0 && t.cpu > t.smt_sibling as usize && t.cpu > 0 {
             let p = PathBuf::from(format!("/sys/devices/system/cpu/cpu{}/online", t.cpu));
-            if let Some(prev) = read_trimmed(p.to_string_lossy().as_ref()) {
-                if prev == "1" && fs::write(&p, "0\n").is_ok() {
-                    snapshot
-                        .values
-                        .entry(p.to_string_lossy().to_string())
-                        .or_insert("1".into());
-                    parked += 1;
-                }
+            if let Some(prev) = read_trimmed(p.to_string_lossy().as_ref())
+                && prev == "1"
+                && fs::write(&p, "0\n").is_ok()
+            {
+                snapshot
+                    .values
+                    .entry(p.to_string_lossy().to_string())
+                    .or_insert("1".into());
+                parked += 1;
             }
         }
     }
@@ -1076,24 +1076,22 @@ pub fn boot_cmdline_tips() -> Vec<String> {
     }
     if Path::new("/sys/module/nvme_core/parameters/default_ps_max_latency_us").exists()
         && !cmdline.contains("nvme_core.default_ps_max_latency_us=")
+        && let Some(cur) =
+            read_trimmed("/sys/module/nvme_core/parameters/default_ps_max_latency_us")
+        && cur.parse::<u64>().unwrap_or(0) == 0
     {
-        if let Some(cur) = read_trimmed("/sys/module/nvme_core/parameters/default_ps_max_latency_us")
-        {
-            if cur.parse::<u64>().unwrap_or(0) == 0 {
-                tips.push(
+        tips.push(
                     "Add `nvme_core.default_ps_max_latency_us=100000` to enable NVMe APST sleep (~0.5-1W idle)".into(),
                 );
-            }
-        }
     }
-    if Path::new("/sys/class/drm/card0/device/vendor").exists()
-        || Path::new("/sys/class/drm/card1/device/vendor").exists()
+    if (Path::new("/sys/class/drm/card0/device/vendor").exists()
+        || Path::new("/sys/class/drm/card1/device/vendor").exists())
+        && !cmdline.contains("rcu_nocbs=")
     {
-        if !cmdline.contains("rcu_nocbs=") {
-            tips.push(
-                "Optional ultra-idle: add `rcu_nocbs=all` to offload RCU callbacks off sleeping cores".into(),
-            );
-        }
+        tips.push(
+            "Optional ultra-idle: add `rcu_nocbs=all` to offload RCU callbacks off sleeping cores"
+                .into(),
+        );
     }
     tips
 }

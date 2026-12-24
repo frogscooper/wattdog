@@ -14,7 +14,12 @@ const UDEV_DST: &str = "/etc/udev/rules.d/99-wattdog.rules";
 const TUNE_UNIT_DST: &str = "/etc/systemd/system/wattdog-tune.service";
 const SCHED_UNIT_DST: &str = "/etc/systemd/system/wattdog-sched.service";
 
-pub fn install_wattdog(with_sched: bool, endurance: bool, guided_dvfs: bool, dry_run: bool) -> Result<()> {
+pub fn install_wattdog(
+    with_sched: bool,
+    endurance: bool,
+    guided_dvfs: bool,
+    dry_run: bool,
+) -> Result<()> {
     let exe = std::env::current_exe().context("locating current wattdog executable")?;
 
     let tweaks = audit_hardware();
@@ -147,7 +152,10 @@ pub fn uninstall_wattdog(restore: bool) -> Result<()> {
         let snap = default_snapshot_path();
         if snap.exists() {
             let (n, errs) = restore_snapshot(&snap)?;
-            println!("Restored {n} original hardware knobs from {}", snap.display());
+            println!(
+                "Restored {n} original hardware knobs from {}",
+                snap.display()
+            );
             for e in errs {
                 eprintln!("  warn: {e}");
             }

@@ -6,16 +6,16 @@ use anyhow::{Context, Result};
 use libbpf_rs::{Link, MapCore, MapFlags, OpenObject};
 use scx_utils::{scx_ops_attach, scx_ops_load, scx_ops_open, uei_exited, uei_report, uei_set_size};
 use std::collections::HashMap;
-use std::mem::{size_of, MaybeUninit};
+use std::mem::{MaybeUninit, size_of};
 use std::time::Instant;
 
 use crate::bpf_intf::{
-    wattdog_cpu_stats, wattdog_cpu_topo, wattdog_nn_ctrl, wattdog_nn_weights, wattdog_pid_stats,
     WATTDOG_LAT_BUCKETS, WATTDOG_MAX_CPUS, WATTDOG_MAX_LLCS, WATTDOG_PID_POLICY_EXEMPT,
-    WATTDOG_PID_POLICY_NORMAL, WATTDOG_PID_POLICY_QUARANTINE,
+    WATTDOG_PID_POLICY_NORMAL, WATTDOG_PID_POLICY_QUARANTINE, wattdog_cpu_stats, wattdog_cpu_topo,
+    wattdog_nn_ctrl, wattdog_nn_weights, wattdog_pid_stats,
 };
 use crate::bpf_skel::{BpfSkel, BpfSkelBuilder};
-use crate::nn::{NnWeights, NN_IN, NN_OUT};
+use crate::nn::{NN_IN, NN_OUT, NnWeights};
 use crate::telemetry::detect_cpu_topology;
 
 /// Upper bound in microseconds for each of the 16 log2 latency buckets in `wattdog.bpf.c`.
@@ -192,8 +192,9 @@ impl<'obj> WattdogScheduler<'obj> {
 
         uei_set_size!(open_skel, wattdog_ops, uei);
 
-        let mut skel = scx_ops_load!(open_skel, wattdog_ops, uei)
-            .context("failed to load/verify wattdog BPF program (need CAP_BPF + CAP_SYS_ADMIN / sudo)")?;
+        let mut skel = scx_ops_load!(open_skel, wattdog_ops, uei).context(
+            "failed to load/verify wattdog BPF program (need CAP_BPF + CAP_SYS_ADMIN / sudo)",
+        )?;
 
         // 1. Populate full LLC / SMT / physical core / capacity topology map + efficiency-first
         //    `pack_order_map` (E-cores & CCD0 first, SMT siblings paired -> P-cores last!),
@@ -234,7 +235,11 @@ impl<'obj> WattdogScheduler<'obj> {
             pack_ranks[idx] = rank as u32;
             skel.maps
                 .pack_order_map
-                .update(&(rank as u32).to_ne_bytes(), &cpu_id.to_ne_bytes(), MapFlags::ANY)
+                .update(
+                    &(rank as u32).to_ne_bytes(),
+                    &cpu_id.to_ne_bytes(),
+                    MapFlags::ANY,
+                )
                 .context("updating pack_order_map")?;
         }
 
@@ -388,7 +393,7 @@ impl<'obj> WattdogScheduler<'obj> {
                 let _ = self.skel.maps.pid_policy_map.delete(&key);
             }
             PidPolicy::Quarantine => {
-                let val = (WATTDOG_PID_POLICY_QUARANTINE as u32).to_ne_bytes();
+                let val = WATTDOG_PID_POLICY_QUARANTINE.to_ne_bytes();
                 self.skel
                     .maps
                     .pid_policy_map
@@ -396,7 +401,7 @@ impl<'obj> WattdogScheduler<'obj> {
                     .context("updating pid_policy_map (quarantine)")?;
             }
             PidPolicy::Exempt => {
-                let val = (WATTDOG_PID_POLICY_EXEMPT as u32).to_ne_bytes();
+                let val = WATTDOG_PID_POLICY_EXEMPT.to_ne_bytes();
                 self.skel
                     .maps
                     .pid_policy_map
@@ -490,8 +495,10 @@ impl<'obj> WattdogScheduler<'obj> {
         let avg_out = cur.avg_out;
 
         let mut per_cpu = Vec::with_capacity(cur.per_cpu_raw.len());
-        for (cpu, &(is_busy, last_util, last_perf, last_pack_bias, last_lat_us, last_slice_us, disp)) in
-            cur.per_cpu_raw.iter().enumerate()
+        for (
+            cpu,
+            &(is_busy, last_util, last_perf, last_pack_bias, last_lat_us, last_slice_us, disp),
+        ) in cur.per_cpu_raw.iter().enumerate()
         {
             let prev_d = self.prev_per_cpu_disp.get(cpu).copied().unwrap_or(0);
             let dispatches_delta = disp.saturating_sub(prev_d);
@@ -543,7 +550,10 @@ impl<'obj> WattdogScheduler<'obj> {
     /// Read top power/wakeup-heavy processes directly from the in-kernel LRU map.
     pub fn read_top_pids(&mut self, limit: usize) -> Vec<KernelPidStat> {
         let now = Instant::now();
-        let dt = now.duration_since(self.prev_pid_time).as_secs_f64().max(0.05);
+        let dt = now
+            .duration_since(self.prev_pid_time)
+            .as_secs_f64()
+            .max(0.05);
         let mut next_prev = HashMap::new();
         let mut out = Vec::new();
 
@@ -702,7 +712,11 @@ pub fn histogram_percentile(buckets: &[u64; 16], q: f64) -> f64 {
         cum += cnt;
         if cum >= target {
             let hi = LAT_BUCKET_BOUNDS_US[i];
-            let lo = if i == 0 { 0.0 } else { LAT_BUCKET_BOUNDS_US[i - 1] };
+            let lo = if i == 0 {
+                0.0
+            } else {
+                LAT_BUCKET_BOUNDS_US[i - 1]
+            };
             let prev_cum = cum - cnt;
             let frac = if cnt > 0 {
                 (target.saturating_sub(prev_cum) as f64) / (cnt as f64)
@@ -724,10 +738,13 @@ mod tests {
         let mut h = [0u64; 16];
         h[0] = 50; // <16us
         h[2] = 45; // 32..64us
-        h[6] = 5;  // 512..1024us
+        h[6] = 5; // 512..1024us
         let p50 = histogram_percentile(&h, 0.50);
         let p99 = histogram_percentile(&h, 0.99);
         assert!(p50 <= 16.0, "p50 should be <= 16us, got {p50}");
-        assert!(p99 > 512.0 && p99 <= 1024.0, "p99 should be in (512, 1024], got {p99}");
+        assert!(
+            p99 > 512.0 && p99 <= 1024.0,
+            "p99 should be in (512, 1024], got {p99}"
+        );
     }
 }

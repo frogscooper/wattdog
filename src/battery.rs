@@ -3,7 +3,7 @@
 //! ASUS, Dell, MSI, System76, Tuxedo, Huawei, LG, Samsung, Toshiba), legacy ThinkPad
 //! `charge_{start,stop}_threshold`, and Lenovo IdeaPad `conservation_mode`.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::PathBuf;
 
@@ -104,20 +104,19 @@ pub fn print_battery_report() -> Result<()> {
                 full,
                 des,
                 health,
-                cycles
-                    .map(|c| format!(", {c} cycles"))
-                    .unwrap_or_default()
+                cycles.map(|c| format!(", {c} cycles")).unwrap_or_default()
             );
         }
-        if let (Some(now), Some(pw)) = (en_now, power_w) {
-            if status == "Discharging" && pw > 0.2 {
-                println!(
-                    "  Live Draw:  {:.2} W  ({:.2} Wh left -> {:.1} hrs remaining)",
-                    pw,
-                    now,
-                    now / pw
-                );
-            }
+        if let (Some(now), Some(pw)) = (en_now, power_w)
+            && status == "Discharging"
+            && pw > 0.2
+        {
+            println!(
+                "  Live Draw:  {:.2} W  ({:.2} Wh left -> {:.1} hrs remaining)",
+                pw,
+                now,
+                now / pw
+            );
         }
 
         let start_val = b
@@ -169,11 +168,7 @@ pub fn set_battery_limit(stop_pct: u32, start_pct: Option<u32>) -> Result<()> {
     for b in bats {
         if let Some(end_p) = &b.end_path {
             // If lowering stop below existing start, write start first; if raising, write stop first
-            let cur_start = b
-                .start_path
-                .as_ref()
-                .and_then(|p| read_u64(p))
-                .unwrap_or(0) as u32;
+            let cur_start = b.start_path.as_ref().and_then(|p| read_u64(p)).unwrap_or(0) as u32;
             if stop_pct <= cur_start {
                 if let Some(start_p) = &b.start_path {
                     fs::write(start_p, format!("{start}\n"))

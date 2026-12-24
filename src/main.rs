@@ -11,33 +11,34 @@ mod scheduler;
 mod telemetry;
 mod tui;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use libbpf_rs::OpenObject;
 use serde::Serialize;
 use std::mem::MaybeUninit;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::battery::{print_battery_report, set_battery_limit};
-use crate::bench::{run_benchmark, run_silicon_trainer, BenchOptions};
-use crate::config::{default_config_path, AppPolicySync, ThermalPolicy, WattdogConfig};
+use crate::bench::{BenchOptions, run_benchmark, run_silicon_trainer};
+use crate::config::{AppPolicySync, ThermalPolicy, WattdogConfig, default_config_path};
 use crate::dvfs::DynamicDvfsController;
 use crate::install::{install_wattdog, uninstall_wattdog};
 use crate::nn::{
-    canonical_scenarios, EvalMetrics, NnWeights, PowerProfile, RegimeCmaBank, HIDDEN_NAMES,
-    NN_HIDDEN, NN_IN, NN_OUT, NN_PAIRS, NN_PARAM_COUNT,
+    EvalMetrics, HIDDEN_NAMES, NN_HIDDEN, NN_IN, NN_OUT, NN_PAIRS, NN_PARAM_COUNT, NnWeights,
+    PowerProfile, RegimeCmaBank, canonical_scenarios,
 };
 use crate::optimize::{
-    apply_safe_tweaks_for_mode, audit_hardware_for_mode, boot_cmdline_tips, default_snapshot_path,
-    generate_systemd_export, park_smt_siblings, restore_snapshot, HardwareTweak, OptimizeMode,
+    HardwareTweak, OptimizeMode, apply_safe_tweaks_for_mode, audit_hardware_for_mode,
+    boot_cmdline_tips, default_snapshot_path, generate_systemd_export, park_smt_siblings,
+    restore_snapshot,
 };
 use crate::scheduler::{SchedulerConfig, WattdogScheduler};
-use crate::telemetry::{read_trimmed, resolve_config_dir, HardwareSnapshot, TelemetryReader};
-use crate::tui::{run_tui, TuiOptions};
+use crate::telemetry::{HardwareSnapshot, TelemetryReader, read_trimmed, resolve_config_dir};
+use crate::tui::{TuiOptions, run_tui};
 
 #[derive(Parser)]
 #[command(
@@ -289,14 +290,18 @@ fn default_weights_path() -> PathBuf {
     resolve_config_dir().join("weights.json")
 }
 
-fn load_or_prior_bank(path: &PathBuf) -> ([NnWeights; 3], Option<(u32, f64)>, Option<f64>) {
+fn load_or_prior_bank(path: &Path) -> ([NnWeights; 3], Option<(u32, f64)>, Option<f64>) {
     if path.exists() {
         match NnWeights::load_profile(path) {
             Ok(p) => {
-                let bank = p.regime_weights.unwrap_or_else(|| {
-                    [p.weights.clone(), p.weights.clone(), p.weights.clone()]
-                });
-                return (bank, Some((p.generation, p.best_loss)), p.calibrated_knee_pct);
+                let bank = p
+                    .regime_weights
+                    .unwrap_or_else(|| [p.weights.clone(), p.weights.clone(), p.weights.clone()]);
+                return (
+                    bank,
+                    Some((p.generation, p.best_loss)),
+                    p.calibrated_knee_pct,
+                );
             }
             Err(e) => eprintln!(
                 "note: could not load {}: {e}; using {NN_IN}->{NN_HIDDEN}->{NN_OUT} energy-aware prior",
@@ -324,7 +329,8 @@ pub fn demote_pid_os(pid: u32) -> Result<()> {
 
 pub fn undemote_pid_os(pid: u32) -> Result<()> {
     let param = libc::sched_param { sched_priority: 0 };
-    let rc_sched = unsafe { libc::sched_setscheduler(pid as libc::pid_t, libc::SCHED_OTHER, &param) };
+    let rc_sched =
+        unsafe { libc::sched_setscheduler(pid as libc::pid_t, libc::SCHED_OTHER, &param) };
     let rc_prio = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 0) };
     let _ = config::restore_process_timerslack(pid);
     if rc_sched != 0 || rc_prio != 0 {
@@ -501,7 +507,10 @@ fn main() -> Result<()> {
                 println!("Whole System (BAT0): {:.2} W{rem_s}", sys_w);
                 if let Some(cpu_w) = hw.rapl.package_w {
                     let cpu_pct = (cpu_w / sys_w * 100.0).clamp(0.0, 100.0);
-                    println!("  ├─ CPU / SoC (RAPL pkg): {:.2} W ({:.0}%)", cpu_w, cpu_pct);
+                    println!(
+                        "  ├─ CPU / SoC (RAPL pkg): {:.2} W ({:.0}%)",
+                        cpu_w, cpu_pct
+                    );
                     let plat_w = (sys_w - cpu_w).max(0.0);
                     let plat_pct = (plat_w / sys_w * 100.0).clamp(0.0, 100.0);
                     println!(
@@ -627,12 +636,7 @@ fn main() -> Result<()> {
             let hw = tel.sample();
 
             let cpu_w = hw.primary_watts.unwrap_or(5.0);
-            let total_cpu_pct: f64 = hw
-                .top_procs
-                .iter()
-                .map(|p| p.cpu_pct)
-                .sum::<f64>()
-                .max(1.0);
+            let total_cpu_pct: f64 = hw.top_procs.iter().map(|p| p.cpu_pct).sum::<f64>().max(1.0);
 
             println!(
                 "=== wattdog top — per-app power blame (CPU/SoC: {:.2} W {}{}) ===",
@@ -643,8 +647,8 @@ fn main() -> Result<()> {
                     .unwrap_or_default()
             );
             println!(
-                "{:<8} {:<22} {:>9} {:>7} {:>9}  {}",
-                "PID", "COMMAND", "EST mW", "CPU%", "WAKE/s", "NOTE"
+                "{:<8} {:<22} {:>9} {:>7} {:>9}  NOTE",
+                "PID", "COMMAND", "EST mW", "CPU%", "WAKE/s"
             );
             println!("{}", "-".repeat(86));
 
@@ -652,9 +656,9 @@ fn main() -> Result<()> {
                 .top_procs
                 .iter()
                 .map(|p| {
-                    let est_mw =
-                        ((cpu_w * 1000.0) * (p.cpu_pct / total_cpu_pct) + p.wakeups_per_sec * 1.2)
-                            .min(cpu_w * 1000.0);
+                    let est_mw = ((cpu_w * 1000.0) * (p.cpu_pct / total_cpu_pct)
+                        + p.wakeups_per_sec * 1.2)
+                        .min(cpu_w * 1000.0);
                     (p, est_mw)
                 })
                 .collect();
@@ -755,7 +759,9 @@ fn main() -> Result<()> {
                     "Source: {} (gen {generation}, best_loss {loss:.2}{knee_str})",
                     weights_path.display()
                 ),
-                None => println!("Source: built-in SwiGLU energy-aware prior (no saved weights yet)"),
+                None => {
+                    println!("Source: built-in SwiGLU energy-aware prior (no saved weights yet)")
+                }
             }
             println!(
                 "Profile: {} | Thermal: {} | cpuperf=[{pmin}..{pmax}] | slice=[{:.1}..{:.1}ms] | lat_guard={lg}µs\n",
@@ -765,8 +771,8 @@ fn main() -> Result<()> {
                 smax as f64 / 1000.0
             );
             println!(
-                "{:<22} | {:>9} | {:>14} | {:>7} | {:>8} | {:>7} | {}",
-                "Scenario", "cpuperf", "Routing", "Slice", "Cluster", "Urgency", "Top Active SwiGLU Pairs (h@gate)"
+                "{:<22} | {:>9} | {:>14} | {:>7} | {:>8} | {:>7} | Top Active SwiGLU Pairs (h@gate)",
+                "Scenario", "cpuperf", "Routing", "Slice", "Cluster", "Urgency"
             );
             println!("{}", "-".repeat(124));
 
@@ -797,7 +803,7 @@ fn main() -> Result<()> {
                     .enumerate()
                     .filter(|&(_, v)| v > 40)
                     .collect();
-                active.sort_by(|a, b| b.1.cmp(&a.1));
+                active.sort_by_key(|a| std::cmp::Reverse(a.1));
                 let top_str: String = active
                     .iter()
                     .take(3)
@@ -878,7 +884,9 @@ fn main() -> Result<()> {
                     tw.target
                 );
             }
-            println!("\nRun `sudo wattdog optimize --apply` (Balanced) or `sudo wattdog endurance` (Max Battery Hours).");
+            println!(
+                "\nRun `sudo wattdog optimize --apply` (Balanced) or `sudo wattdog endurance` (Max Battery Hours)."
+            );
             Ok(())
         }
 
@@ -1109,7 +1117,7 @@ fn run_headless_scheduler(
     thermal_policy: ThermalPolicy,
     max_temp_c: Option<f64>,
     lat_budget_us: u64,
-    weights_path: &PathBuf,
+    weights_path: &Path,
     train: bool,
     eval_ms: u64,
     perf_min_override: Option<u32>,
@@ -1197,17 +1205,16 @@ fn run_headless_scheduler(
         let watts = hw.primary_watts.unwrap_or(0.0);
 
         let heavy_app = app_sync.sync(Some(&mut sched));
-        let eff_profile = if heavy_app.is_some()
-            && matches!(profile, PowerProfile::Auto | PowerProfile::Eco)
-        {
-            if hw.on_battery {
-                PowerProfile::Balanced
+        let eff_profile =
+            if heavy_app.is_some() && matches!(profile, PowerProfile::Auto | PowerProfile::Eco) {
+                if hw.on_battery {
+                    PowerProfile::Balanced
+                } else {
+                    PowerProfile::Performance
+                }
             } else {
-                PowerProfile::Performance
-            }
-        } else {
-            profile
-        };
+                profile
+            };
 
         let (epmin, epmax, elg, esmin, esmax) = eff_profile.bounds(lat_budget_us);
         let eff_pmin = perf_min_override.unwrap_or(epmin).clamp(64, epmax);
@@ -1272,13 +1279,11 @@ fn run_headless_scheduler(
         );
     }
 
-    if train && bank.total_generations() > 0 {
-        if let Ok(()) = bank.save_to(weights_path) {
-            println!(
-                "\nSaved 3-regime NN weights to {}",
-                weights_path.display()
-            );
-        }
+    if train
+        && bank.total_generations() > 0
+        && let Ok(()) = bank.save_to(weights_path)
+    {
+        println!("\nSaved 3-regime NN weights to {}", weights_path.display());
     }
     println!("Detaching wattdog cleanly...");
     drop(dvfs);
@@ -1413,11 +1418,7 @@ fn print_status(waybar: bool, json: bool) -> Result<()> {
         hw.governor,
         hw.epp,
         if scx_active {
-            if scx_ops.is_empty() {
-                "on"
-            } else {
-                &scx_ops
-            }
+            if scx_ops.is_empty() { "on" } else { &scx_ops }
         } else {
             "off"
         }

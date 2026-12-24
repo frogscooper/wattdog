@@ -12,15 +12,16 @@ use std::time::Instant;
 /// Resolve `~/.config/wattdog`, honoring `SUDO_USER` so `wattdog` and `sudo wattdog`
 /// always share the same weights and sysfs rollback snapshots.
 pub fn resolve_config_dir() -> PathBuf {
-    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-        if !sudo_user.is_empty() && sudo_user != "root" {
-            if let Some(home) = lookup_user_home(&sudo_user) {
-                return home.join(".config/wattdog");
-            }
-            let fallback = PathBuf::from("/home").join(&sudo_user);
-            if fallback.exists() {
-                return fallback.join(".config/wattdog");
-            }
+    if let Ok(sudo_user) = std::env::var("SUDO_USER")
+        && !sudo_user.is_empty()
+        && sudo_user != "root"
+    {
+        if let Some(home) = lookup_user_home(&sudo_user) {
+            return home.join(".config/wattdog");
+        }
+        let fallback = PathBuf::from("/home").join(&sudo_user);
+        if fallback.exists() {
+            return fallback.join(".config/wattdog");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
@@ -204,8 +205,9 @@ impl TelemetryReader {
             .unwrap_or_else(|| "unknown".into());
         let governor = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
             .unwrap_or_else(|| "unknown".into());
-        let epp = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
-            .unwrap_or_else(|| "n/a".into());
+        let epp =
+            read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
+                .unwrap_or_else(|| "n/a".into());
         let boost_enabled = read_boost_enabled();
         let cpuidle_governor = read_trimmed("/sys/devices/system/cpu/cpuidle/current_governor")
             .unwrap_or_else(|| "unknown".into());
@@ -339,7 +341,7 @@ impl TelemetryReader {
                     };
                     dom.last_uj = cur_uj;
                     let watts = (delta_uj as f64) / 1_000_000.0 / dt;
-                    if watts.is_finite() && watts >= 0.0 && watts < 500.0 {
+                    if watts.is_finite() && (0.0..500.0).contains(&watts) {
                         let lower = dom.name.to_lowercase();
                         if lower.starts_with("package") && package_w.is_none() {
                             package_w = Some(watts);
@@ -417,7 +419,10 @@ impl TelemetryReader {
 
     fn sample_top_procs(&mut self, limit: usize) -> Vec<ProcEntry> {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_proc_time).as_secs_f64().max(0.05);
+        let dt = now
+            .duration_since(self.last_proc_time)
+            .as_secs_f64()
+            .max(0.05);
         let cur = read_proc_snapshot();
 
         let mut entries = Vec::new();
@@ -455,16 +460,16 @@ impl TelemetryReader {
 pub fn detect_cpu_topology(nr_cpus: usize) -> Vec<CpuTopologyEntry> {
     let mut raw_max_freq = vec![0u64; nr_cpus];
     let mut global_max_freq = 1u64;
-    for cpu in 0..nr_cpus {
+    for (cpu, raw_max) in raw_max_freq.iter_mut().enumerate().take(nr_cpus) {
         let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
         if let Some(f) = read_u64(Path::new(&p)) {
-            raw_max_freq[cpu] = f;
+            *raw_max = f;
             global_max_freq = global_max_freq.max(f);
         }
     }
 
     let mut out = Vec::with_capacity(nr_cpus);
-    for cpu in 0..nr_cpus {
+    for (cpu, &raw_max) in raw_max_freq.iter().enumerate().take(nr_cpus) {
         let sib_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
         let mut smt_sibling = -1i32;
         if let Some(text) = read_trimmed(&sib_path) {
@@ -477,7 +482,9 @@ pub fn detect_cpu_topology(nr_cpus: usize) -> Vec<CpuTopologyEntry> {
         }
 
         let llc_path = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3/id");
-        let llc_id = read_u64(Path::new(&llc_path)).map(|v| v as i32).unwrap_or(0);
+        let llc_id = read_u64(Path::new(&llc_path))
+            .map(|v| v as i32)
+            .unwrap_or(0);
 
         let core_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_id");
         let core_id = read_u64(Path::new(&core_path)).unwrap_or(cpu as u64) as u32;
@@ -486,22 +493,23 @@ pub fn detect_cpu_topology(nr_cpus: usize) -> Vec<CpuTopologyEntry> {
         let cap_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
         let capacity = if let Some(cap) = read_u64(Path::new(&cap_path)) {
             (cap as u32).clamp(1, 1024)
-        } else if raw_max_freq[cpu] > 0 {
-            (((raw_max_freq[cpu] * 1024) / global_max_freq) as u32).clamp(128, 1024)
+        } else if raw_max > 0 {
+            (((raw_max * 1024) / global_max_freq) as u32).clamp(128, 1024)
         } else {
             1024
         };
 
         // Vendor-agnostic silicon-binned preferred-core rank (higher = higher MHz per Volt!):
         // AMD CPPC prefcore_ranking -> AMD highest_perf -> normalized cpuinfo_max_freq.
-        let pref_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/amd_pstate_prefcore_ranking");
+        let pref_path =
+            format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/amd_pstate_prefcore_ranking");
         let hi_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/amd_pstate_highest_perf");
         let prefcore_rank = read_u64(Path::new(&pref_path))
             .or_else(|| read_u64(Path::new(&hi_path)))
             .map(|v| v as u32)
             .unwrap_or_else(|| {
-                if raw_max_freq[cpu] > 0 {
-                    ((raw_max_freq[cpu] * 1024) / global_max_freq) as u32
+                if raw_max > 0 {
+                    ((raw_max * 1024) / global_max_freq) as u32
                 } else {
                     100
                 }
@@ -608,23 +616,24 @@ fn read_hwmon() -> HwmonTelemetry {
                     out.cpu_temp_c = Some(c);
                 }
             }
-        } else if lower == "acpitz" && acpi_temp_fallback.is_none() {
-            if let Some(mc) = read_u64(&p.join("temp1_input")) {
-                let c = mc as f64 / 1000.0;
-                if (5.0..130.0).contains(&c) {
-                    acpi_temp_fallback = Some(c);
-                }
+        } else if lower == "acpitz"
+            && acpi_temp_fallback.is_none()
+            && let Some(mc) = read_u64(&p.join("temp1_input"))
+        {
+            let c = mc as f64 / 1000.0;
+            if (5.0..130.0).contains(&c) {
+                acpi_temp_fallback = Some(c);
             }
         }
 
         // GPU temperature & APU/GPU power
         if lower == "amdgpu" || lower == "nouveau" || lower == "xe" || lower == "i915" {
-            if out.gpu_temp_c.is_none() {
-                if let Some(mc) = read_u64(&p.join("temp1_input")) {
-                    let c = mc as f64 / 1000.0;
-                    if (5.0..130.0).contains(&c) {
-                        out.gpu_temp_c = Some(c);
-                    }
+            if out.gpu_temp_c.is_none()
+                && let Some(mc) = read_u64(&p.join("temp1_input"))
+            {
+                let c = mc as f64 / 1000.0;
+                if (5.0..130.0).contains(&c) {
+                    out.gpu_temp_c = Some(c);
                 }
             }
             if out.soc_power_w.is_none() {
@@ -654,22 +663,22 @@ fn read_hwmon() -> HwmonTelemetry {
         }
 
         // NVMe temperature
-        if lower == "nvme" && out.nvme_temp_c.is_none() {
-            if let Some(mc) = read_u64(&p.join("temp1_input")) {
-                let c = mc as f64 / 1000.0;
-                if (5.0..120.0).contains(&c) {
-                    out.nvme_temp_c = Some(c);
-                }
+        if lower == "nvme"
+            && out.nvme_temp_c.is_none()
+            && let Some(mc) = read_u64(&p.join("temp1_input"))
+        {
+            let c = mc as f64 / 1000.0;
+            if (5.0..120.0).contains(&c) {
+                out.nvme_temp_c = Some(c);
             }
         }
 
         // Fan speed (prefer thinkpad / dell_smm / chassis EC fans)
-        if out.fan_rpm.is_none() {
-            if let Some(rpm) = read_u64(&p.join("fan1_input")) {
-                if rpm < 20_000 {
-                    out.fan_rpm = Some(rpm as u32);
-                }
-            }
+        if out.fan_rpm.is_none()
+            && let Some(rpm) = read_u64(&p.join("fan1_input"))
+            && rpm < 20_000
+        {
+            out.fan_rpm = Some(rpm as u32);
         }
     }
 
@@ -694,9 +703,10 @@ fn read_battery() -> Option<BatteryInfo> {
 
         let power_w = if let Some(uw) = read_u64(&p.join("power_now")) {
             Some(uw as f64 / 1_000_000.0)
-        } else if let (Some(ua), Some(uv)) =
-            (read_u64(&p.join("current_now")), read_u64(&p.join("voltage_now")))
-        {
+        } else if let (Some(ua), Some(uv)) = (
+            read_u64(&p.join("current_now")),
+            read_u64(&p.join("voltage_now")),
+        ) {
             Some((ua as f64 * uv as f64) / 1e12)
         } else {
             None
@@ -846,16 +856,16 @@ fn read_abm_level() -> Option<u8> {
     let entries = fs::read_dir("/sys/class/drm").ok()?;
     for e in entries.flatten() {
         let p = e.path();
-        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-            if name.contains("eDP") {
-                if let Some(v) =
-                    read_trimmed(p.join("amdgpu/panel_power_savings").to_string_lossy().as_ref())
-                {
-                    if let Ok(lvl) = v.parse::<u8>() {
-                        return Some(lvl);
-                    }
-                }
-            }
+        if let Some(name) = p.file_name().and_then(|s| s.to_str())
+            && name.contains("eDP")
+            && let Some(v) = read_trimmed(
+                p.join("amdgpu/panel_power_savings")
+                    .to_string_lossy()
+                    .as_ref(),
+            )
+            && let Ok(lvl) = v.parse::<u8>()
+        {
+            return Some(lvl);
         }
     }
     None
@@ -865,12 +875,13 @@ fn read_backlight_pct() -> Option<f64> {
     let entries = fs::read_dir("/sys/class/backlight").ok()?;
     for e in entries.flatten() {
         let p = e.path();
-        let cur = read_u64(&p.join("actual_brightness")).or_else(|| read_u64(&p.join("brightness")));
+        let cur =
+            read_u64(&p.join("actual_brightness")).or_else(|| read_u64(&p.join("brightness")));
         let max = read_u64(&p.join("max_brightness"));
-        if let (Some(c), Some(m)) = (cur, max) {
-            if m > 0 {
-                return Some((c as f64 / m as f64 * 100.0).clamp(0.0, 100.0));
-            }
+        if let (Some(c), Some(m)) = (cur, max)
+            && m > 0
+        {
+            return Some((c as f64 / m as f64 * 100.0).clamp(0.0, 100.0));
         }
     }
     None
@@ -886,14 +897,13 @@ fn read_wifi_ps_cached() -> Option<bool> {
         if let Ok(out) = std::process::Command::new("iw")
             .args(["dev", &iface, "get", "power_save"])
             .output()
+            && out.status.success()
         {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if text.to_lowercase().contains("power save: on") {
-                    return Some(true);
-                } else if text.to_lowercase().contains("power save: off") {
-                    return Some(false);
-                }
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.to_lowercase().contains("power save: on") {
+                return Some(true);
+            } else if text.to_lowercase().contains("power save: off") {
+                return Some(false);
             }
         }
     }

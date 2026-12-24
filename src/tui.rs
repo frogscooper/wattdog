@@ -8,14 +8,14 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Bar, BarChart, BarGroup, Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Sparkline, Table,
+    Bar, BarChart, BarGroup, Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table,
     TableState, Tabs, Wrap,
 };
 use ratatui::{Frame, Terminal};
@@ -25,16 +25,14 @@ use std::time::{Duration, Instant};
 
 use crate::config::{AppPolicySync, ThermalPolicy, WattdogConfig};
 use crate::dvfs::DynamicDvfsController;
-use crate::nn::{
-    EvalMetrics, NnWeights, PowerProfile, RegimeCmaBank, FEATURE_NAMES, HIDDEN_NAMES, NN_IN,
-};
+use crate::nn::{EvalMetrics, FEATURE_NAMES, NN_IN, NnWeights, PowerProfile, RegimeCmaBank};
 use crate::optimize::{
-    apply_safe_tweaks, apply_safe_tweaks_for_mode, apply_single_tweak, audit_hardware_for_mode,
-    default_snapshot_path, restore_snapshot, HardwareTweak, OptimizeMode,
+    HardwareTweak, OptimizeMode, apply_safe_tweaks, apply_safe_tweaks_for_mode, apply_single_tweak,
+    audit_hardware_for_mode, default_snapshot_path, restore_snapshot,
 };
 use crate::scheduler::{
-    KernelPidStat, KernelStatsDelta, PidPolicy, WattdogScheduler, LAT_BUCKET_BOUNDS_US,
-    LAT_BUCKET_LABELS,
+    KernelPidStat, KernelStatsDelta, LAT_BUCKET_BOUNDS_US, LAT_BUCKET_LABELS, PidPolicy,
+    WattdogScheduler,
 };
 use crate::telemetry::{CpuTopologyEntry, HardwareSnapshot, TelemetryReader};
 use crate::{demote_pid_os, undemote_pid_os};
@@ -266,277 +264,273 @@ pub fn run_tui(
             terminal.draw(|f| draw_ui(f, &mut state))?;
 
             let timeout = tick_rate.saturating_sub(last_tick.elapsed());
-            if event::poll(timeout)? {
-                if let Event::Key(key) = event::read()? {
-                    if key.code == KeyCode::Char('q')
-                        || (key.code == KeyCode::Char('c')
-                            && key.modifiers.contains(KeyModifiers::CONTROL))
-                    {
-                        break;
-                    }
-                    if state.show_help && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
-                        state.show_help = false;
-                        continue;
-                    }
-                    match key.code {
-                        KeyCode::Char('?') => state.show_help = !state.show_help,
-                        KeyCode::Tab => {
-                            state.tab = state.tab.next();
-                            if state.tab == Tab::Optimize {
-                                refresh_tweaks(&mut state);
-                            }
-                        }
-                        KeyCode::BackTab => {
-                            state.tab = state.tab.prev();
-                            if state.tab == Tab::Optimize {
-                                refresh_tweaks(&mut state);
-                            }
-                        }
-                        KeyCode::Char('1') => state.tab = Tab::Overview,
-                        KeyCode::Char('2') => state.tab = Tab::CoresNn,
-                        KeyCode::Char('3') => state.tab = Tab::Latency,
-                        KeyCode::Char('4') => {
-                            state.tab = Tab::Optimize;
+            if event::poll(timeout)?
+                && let Event::Key(key) = event::read()?
+            {
+                if key.code == KeyCode::Char('q')
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL))
+                {
+                    break;
+                }
+                if state.show_help && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+                    state.show_help = false;
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('?') => state.show_help = !state.show_help,
+                    KeyCode::Tab => {
+                        state.tab = state.tab.next();
+                        if state.tab == Tab::Optimize {
                             refresh_tweaks(&mut state);
                         }
-                        KeyCode::Up | KeyCode::Char('k') if state.tab == Tab::Optimize => {
-                            if !state.tweaks.is_empty() {
-                                let i = state.opt_table_state.selected().unwrap_or(0);
-                                let next = if i == 0 {
-                                    state.tweaks.len() - 1
-                                } else {
-                                    i - 1
-                                };
-                                state.opt_table_state.select(Some(next));
-                            }
+                    }
+                    KeyCode::BackTab => {
+                        state.tab = state.tab.prev();
+                        if state.tab == Tab::Optimize {
+                            refresh_tweaks(&mut state);
                         }
-                        KeyCode::Down | KeyCode::Char('j') if state.tab == Tab::Optimize => {
-                            if !state.tweaks.is_empty() {
-                                let i = state.opt_table_state.selected().unwrap_or(0);
-                                let next = (i + 1) % state.tweaks.len();
-                                state.opt_table_state.select(Some(next));
-                            }
-                        }
-                        KeyCode::Enter | KeyCode::Char(' ') if state.tab == Tab::Optimize => {
-                            if let Some(idx) = state.opt_table_state.selected() {
-                                if let Some(tw) = state.tweaks.get(idx).cloned() {
-                                    let snap = default_snapshot_path();
-                                    match apply_single_tweak(&tw, &snap) {
-                                        Ok(()) => {
-                                            refresh_tweaks(&mut state);
-                                            state.status_msg = format!(
-                                                "Applied `{}` -> {} (snapshot saved)",
-                                                tw.label, tw.target
-                                            );
-                                        }
-                                        Err(e) => {
-                                            state.status_msg = format!("Cannot apply: {e}");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        KeyCode::Char('f') => {
-                            state.thermal_policy = state.thermal_policy.next();
-                            push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
-                            state.status_msg = format!(
-                                "Thermal/Fan policy -> {} ({})",
-                                state.thermal_policy.label(),
-                                match state.thermal_policy {
-                                    ThermalPolicy::Silent => "quiet fan, cool-lap ~62°C cap",
-                                    ThermalPolicy::Balanced => "balanced, trim only above 78°C",
-                                    ThermalPolicy::Performance => "full fan cooling & max clocks",
-                                }
-                            );
-                        }
-                        KeyCode::Char('p') => {
-                            state.profile = state.profile.next();
-                            push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
-                            let (pmin, pmax, lg, smin, smax) =
-                                state.profile.bounds(state.lat_budget_us);
-                            let cap = state
-                                .profile
-                                .active_cpu_cap(state.topology.len(), state.hw.on_battery);
-                            state.bank.set_lat_budget_us(lg as f64);
-                            state.status_msg = format!(
-                                "Profile -> {} (perf {}..{} | cap {} | slice {:.1}..{:.1}ms | guard {}µs)",
-                                state.profile.label(),
-                                pmin,
-                                pmax,
-                                if cap == 0 {
-                                    "all".into()
-                                } else {
-                                    format!("{cap}CPUs")
-                                },
-                                smin as f64 / 1000.0,
-                                smax as f64 / 1000.0,
-                                lg
-                            );
-                        }
-                        KeyCode::Char('[') => {
-                            state.lat_budget_us = state.lat_budget_us.saturating_sub(250).max(500);
-                            push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
-                            let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
-                            state.bank.set_lat_budget_us(lg as f64);
-                            state.status_msg =
-                                format!("Tightened latency guardrail budget -> {lg} µs");
-                        }
-                        KeyCode::Char(']') => {
-                            state.lat_budget_us = (state.lat_budget_us + 250).min(15_000);
-                            push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
-                            let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
-                            state.bank.set_lat_budget_us(lg as f64);
-                            state.status_msg =
-                                format!("Relaxed latency guardrail budget -> {lg} µs");
-                        }
-                        KeyCode::Char('d') => {
-                            let target = if state.nn_attached {
-                                state.kpids.first().map(|p| (p.pid, p.comm.clone()))
+                    }
+                    KeyCode::Char('1') => state.tab = Tab::Overview,
+                    KeyCode::Char('2') => state.tab = Tab::CoresNn,
+                    KeyCode::Char('3') => state.tab = Tab::Latency,
+                    KeyCode::Char('4') => {
+                        state.tab = Tab::Optimize;
+                        refresh_tweaks(&mut state);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if state.tab == Tab::Optimize => {
+                        if !state.tweaks.is_empty() {
+                            let i = state.opt_table_state.selected().unwrap_or(0);
+                            let next = if i == 0 {
+                                state.tweaks.len() - 1
                             } else {
-                                state.hw.top_procs.first().map(|p| (p.pid, p.comm.clone()))
+                                i - 1
                             };
-                            if let Some((pid, comm)) = target {
-                                let _ = demote_pid_os(pid);
-                                if let Some(s) = sched.as_mut() {
-                                    let _ = s.set_pid_policy(pid, PidPolicy::Quarantine);
+                            state.opt_table_state.select(Some(next));
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if state.tab == Tab::Optimize => {
+                        if !state.tweaks.is_empty() {
+                            let i = state.opt_table_state.selected().unwrap_or(0);
+                            let next = (i + 1) % state.tweaks.len();
+                            state.opt_table_state.select(Some(next));
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') if state.tab == Tab::Optimize => {
+                        if let Some(idx) = state.opt_table_state.selected()
+                            && let Some(tw) = state.tweaks.get(idx).cloned()
+                        {
+                            let snap = default_snapshot_path();
+                            match apply_single_tweak(&tw, &snap) {
+                                Ok(()) => {
+                                    refresh_tweaks(&mut state);
+                                    state.status_msg = format!(
+                                        "Applied `{}` -> {} (snapshot saved)",
+                                        tw.label, tw.target
+                                    );
                                 }
-                                state.last_demoted_pid = Some(pid);
-                                state.status_msg = format!(
-                                    "Quarantined & demoted PID {pid} ({comm}) -> Core 0 + nice +19 (press 'u' to undo)"
-                                );
+                                Err(e) => {
+                                    state.status_msg = format!("Cannot apply: {e}");
+                                }
                             }
                         }
-                        KeyCode::Char('u') => {
-                            if let Some(pid) = state.last_demoted_pid.take() {
-                                let _ = undemote_pid_os(pid);
-                                if let Some(s) = sched.as_mut() {
-                                    let _ = s.set_pid_policy(pid, PidPolicy::Normal);
-                                }
-                                state.status_msg = format!(
-                                    "Restored PID {pid} -> normal priority & kernel scheduling"
-                                );
+                    }
+                    KeyCode::Char('f') => {
+                        state.thermal_policy = state.thermal_policy.next();
+                        push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
+                        state.status_msg = format!(
+                            "Thermal/Fan policy -> {} ({})",
+                            state.thermal_policy.label(),
+                            match state.thermal_policy {
+                                ThermalPolicy::Silent => "quiet fan, cool-lap ~62°C cap",
+                                ThermalPolicy::Balanced => "balanced, trim only above 78°C",
+                                ThermalPolicy::Performance => "full fan cooling & max clocks",
                             }
+                        );
+                    }
+                    KeyCode::Char('p') => {
+                        state.profile = state.profile.next();
+                        push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
+                        let (pmin, pmax, lg, smin, smax) =
+                            state.profile.bounds(state.lat_budget_us);
+                        let cap = state
+                            .profile
+                            .active_cpu_cap(state.topology.len(), state.hw.on_battery);
+                        state.bank.set_lat_budget_us(lg as f64);
+                        state.status_msg = format!(
+                            "Profile -> {} (perf {}..{} | cap {} | slice {:.1}..{:.1}ms | guard {}µs)",
+                            state.profile.label(),
+                            pmin,
+                            pmax,
+                            if cap == 0 {
+                                "all".into()
+                            } else {
+                                format!("{cap}CPUs")
+                            },
+                            smin as f64 / 1000.0,
+                            smax as f64 / 1000.0,
+                            lg
+                        );
+                    }
+                    KeyCode::Char('[') => {
+                        state.lat_budget_us = state.lat_budget_us.saturating_sub(250).max(500);
+                        push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
+                        let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
+                        state.bank.set_lat_budget_us(lg as f64);
+                        state.status_msg = format!("Tightened latency guardrail budget -> {lg} µs");
+                    }
+                    KeyCode::Char(']') => {
+                        state.lat_budget_us = (state.lat_budget_us + 250).min(15_000);
+                        push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
+                        let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
+                        state.bank.set_lat_budget_us(lg as f64);
+                        state.status_msg = format!("Relaxed latency guardrail budget -> {lg} µs");
+                    }
+                    KeyCode::Char('d') => {
+                        let target = if state.nn_attached {
+                            state.kpids.first().map(|p| (p.pid, p.comm.clone()))
+                        } else {
+                            state.hw.top_procs.first().map(|p| (p.pid, p.comm.clone()))
+                        };
+                        if let Some((pid, comm)) = target {
+                            let _ = demote_pid_os(pid);
+                            if let Some(s) = sched.as_mut() {
+                                let _ = s.set_pid_policy(pid, PidPolicy::Quarantine);
+                            }
+                            state.last_demoted_pid = Some(pid);
+                            state.status_msg = format!(
+                                "Quarantined & demoted PID {pid} ({comm}) -> Core 0 + nice +19 (press 'u' to undo)"
+                            );
                         }
-                        KeyCode::Char('t') => {
-                            if state.nn_attached {
-                                state.train_enabled = !state.train_enabled;
-                                if !state.train_enabled {
-                                    state.active_weights = state.bank.active().best_weights.clone();
-                                    if let Some(s) = sched.as_mut() {
-                                        let _ = s.hot_swap_weights(
-                                            &state.active_weights,
-                                            state.bank.active().generation,
-                                        );
-                                    }
-                                    state.status_msg =
-                                        "Online CMA-ES paused — locked to best NN weights".into();
-                                } else {
-                                    state.status_msg =
-                                        "Online Antithetic CMA-ES training resumed".into();
+                    }
+                    KeyCode::Char('u') => {
+                        if let Some(pid) = state.last_demoted_pid.take() {
+                            let _ = undemote_pid_os(pid);
+                            if let Some(s) = sched.as_mut() {
+                                let _ = s.set_pid_policy(pid, PidPolicy::Normal);
+                            }
+                            state.status_msg = format!(
+                                "Restored PID {pid} -> normal priority & kernel scheduling"
+                            );
+                        }
+                    }
+                    KeyCode::Char('t') => {
+                        if state.nn_attached {
+                            state.train_enabled = !state.train_enabled;
+                            if !state.train_enabled {
+                                state.active_weights = state.bank.active().best_weights.clone();
+                                if let Some(s) = sched.as_mut() {
+                                    let _ = s.hot_swap_weights(
+                                        &state.active_weights,
+                                        state.bank.active().generation,
+                                    );
                                 }
+                                state.status_msg =
+                                    "Online CMA-ES paused — locked to best NN weights".into();
                             } else {
                                 state.status_msg =
-                                    "Cannot train: kernel NN not attached (run with sudo)".into();
+                                    "Online Antithetic CMA-ES training resumed".into();
                             }
-                        }
-                        KeyCode::Char('n') => {
-                            if let Some(s) = sched.as_mut() {
-                                let next = !s.nn_enabled();
-                                if s.set_nn_enabled(next).is_ok() {
-                                    state.nn_enabled = next;
-                                    state.status_msg = if next {
-                                        "In-kernel NN ENABLED (live A/B comparison active)".into()
-                                    } else {
-                                        "In-kernel NN BYPASSED (collecting stock A/B baseline)"
-                                            .into()
-                                    };
-                                }
-                            }
-                        }
-                        KeyCode::Char('R') => {
-                            let prior = NnWeights::energy_aware_prior();
-                            let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
-                            state.bank =
-                                RegimeCmaBank::from_single(prior.clone(), lg as f64, 0x5744_4F47);
-                            state.active_weights = prior;
-                            state.loss_history.clear();
-                            if let Some(s) = sched.as_mut() {
-                                let _ = s.hot_swap_weights(&state.active_weights, 0);
-                            }
+                        } else {
                             state.status_msg =
-                                "Reset all 3 regime NN banks to built-in energy-aware prior".into();
+                                "Cannot train: kernel NN not attached (run with sudo)".into();
                         }
-                        KeyCode::Char('e') => {
-                            let snap = default_snapshot_path();
-                            match apply_safe_tweaks_for_mode(&snap, OptimizeMode::Endurance) {
-                                Ok((n, notes)) => {
-                                    state.profile = PowerProfile::Endurance;
-                                    push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
-                                    refresh_tweaks(&mut state);
-                                    state.status_msg = if notes.is_empty() {
-                                        format!("ENDURANCE active: applied {n} max-hours tweaks (turbo OFF, EPP=power, ABM=3, Wi-Fi PS)")
-                                    } else {
-                                        format!(
-                                            "ENDURANCE applied {n} tweaks ({} skipped/denied)",
-                                            notes.len()
-                                        )
-                                    };
-                                }
-                                Err(e) => {
-                                    state.status_msg = format!("Endurance failed: {e}");
-                                }
-                            }
-                        }
-                        KeyCode::Char('a') => {
-                            let snap = default_snapshot_path();
-                            match apply_safe_tweaks(&snap) {
-                                Ok((n, notes)) => {
-                                    refresh_tweaks(&mut state);
-                                    state.status_msg = if notes.is_empty() {
-                                        format!("Applied {n} safe hardware power optimizations (snapshot saved)")
-                                    } else {
-                                        format!(
-                                            "Applied {n} tweaks ({} skipped/denied)",
-                                            notes.len()
-                                        )
-                                    };
-                                }
-                                Err(e) => {
-                                    state.status_msg = format!("Optimize failed: {e}");
-                                }
-                            }
-                        }
-                        KeyCode::Char('r') => {
-                            let snap = default_snapshot_path();
-                            match restore_snapshot(&snap) {
-                                Ok((n, errs)) => {
-                                    refresh_tweaks(&mut state);
-                                    state.status_msg = format!(
-                                        "Restored {n} sysfs knobs from snapshot ({} errors)",
-                                        errs.len()
-                                    );
-                                }
-                                Err(e) => {
-                                    state.status_msg = format!("Restore failed: {e}");
-                                }
-                            }
-                        }
-                        KeyCode::Char('s') => {
-                            match state.bank.save_to(&state.weights_path) {
-                                Ok(_) => {
-                                    state.status_msg = format!(
-                                        "Saved 3-regime NN weights (total gen {}) to {}",
-                                        state.bank.total_generations(),
-                                        state.weights_path.display()
-                                    );
-                                }
-                                Err(e) => {
-                                    state.status_msg = format!("Save failed: {e}");
-                                }
-                            }
-                        }
-                        _ => {}
                     }
+                    KeyCode::Char('n') => {
+                        if let Some(s) = sched.as_mut() {
+                            let next = !s.nn_enabled();
+                            if s.set_nn_enabled(next).is_ok() {
+                                state.nn_enabled = next;
+                                state.status_msg = if next {
+                                    "In-kernel NN ENABLED (live A/B comparison active)".into()
+                                } else {
+                                    "In-kernel NN BYPASSED (collecting stock A/B baseline)".into()
+                                };
+                            }
+                        }
+                    }
+                    KeyCode::Char('R') => {
+                        let prior = NnWeights::energy_aware_prior();
+                        let (_, _, lg, _, _) = state.profile.bounds(state.lat_budget_us);
+                        state.bank =
+                            RegimeCmaBank::from_single(prior.clone(), lg as f64, 0x5744_4F47);
+                        state.active_weights = prior;
+                        state.loss_history.clear();
+                        if let Some(s) = sched.as_mut() {
+                            let _ = s.hot_swap_weights(&state.active_weights, 0);
+                        }
+                        state.status_msg =
+                            "Reset all 3 regime NN banks to built-in energy-aware prior".into();
+                    }
+                    KeyCode::Char('e') => {
+                        let snap = default_snapshot_path();
+                        match apply_safe_tweaks_for_mode(&snap, OptimizeMode::Endurance) {
+                            Ok((n, notes)) => {
+                                state.profile = PowerProfile::Endurance;
+                                push_live_ctrl(&mut state, sched.as_mut(), &mut dvfs);
+                                refresh_tweaks(&mut state);
+                                state.status_msg = if notes.is_empty() {
+                                    format!(
+                                        "ENDURANCE active: applied {n} max-hours tweaks (turbo OFF, EPP=power, ABM=3, Wi-Fi PS)"
+                                    )
+                                } else {
+                                    format!(
+                                        "ENDURANCE applied {n} tweaks ({} skipped/denied)",
+                                        notes.len()
+                                    )
+                                };
+                            }
+                            Err(e) => {
+                                state.status_msg = format!("Endurance failed: {e}");
+                            }
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        let snap = default_snapshot_path();
+                        match apply_safe_tweaks(&snap) {
+                            Ok((n, notes)) => {
+                                refresh_tweaks(&mut state);
+                                state.status_msg = if notes.is_empty() {
+                                    format!(
+                                        "Applied {n} safe hardware power optimizations (snapshot saved)"
+                                    )
+                                } else {
+                                    format!("Applied {n} tweaks ({} skipped/denied)", notes.len())
+                                };
+                            }
+                            Err(e) => {
+                                state.status_msg = format!("Optimize failed: {e}");
+                            }
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        let snap = default_snapshot_path();
+                        match restore_snapshot(&snap) {
+                            Ok((n, errs)) => {
+                                refresh_tweaks(&mut state);
+                                state.status_msg = format!(
+                                    "Restored {n} sysfs knobs from snapshot ({} errors)",
+                                    errs.len()
+                                );
+                            }
+                            Err(e) => {
+                                state.status_msg = format!("Restore failed: {e}");
+                            }
+                        }
+                    }
+                    KeyCode::Char('s') => match state.bank.save_to(&state.weights_path) {
+                        Ok(_) => {
+                            state.status_msg = format!(
+                                "Saved 3-regime NN weights (total gen {}) to {}",
+                                state.bank.total_generations(),
+                                state.weights_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            state.status_msg = format!("Save failed: {e}");
+                        }
+                    },
+                    _ => {}
                 }
             }
 
@@ -602,11 +596,15 @@ pub fn run_tui(
                         for i in 0..16 {
                             state.cum_lat_hist[i] += state.kstats.lat_hist[i];
                         }
-                        state.p50_history.push(state.kstats.p50_lat_us.round() as u64);
+                        state
+                            .p50_history
+                            .push(state.kstats.p50_lat_us.round() as u64);
                         if state.p50_history.len() > 100 {
                             state.p50_history.remove(0);
                         }
-                        state.p99_history.push(state.kstats.p99_lat_us.round() as u64);
+                        state
+                            .p99_history
+                            .push(state.kstats.p99_lat_us.round() as u64);
                         if state.p99_history.len() > 100 {
                             state.p99_history.remove(0);
                         }
@@ -672,9 +670,9 @@ pub fn run_tui(
                                     }
                                 }
 
-                                state.loss_history.push(
-                                    (cur_last_loss * 100.0).clamp(0.0, 50_000.0) as u64,
-                                );
+                                state
+                                    .loss_history
+                                    .push((cur_last_loss * 100.0).clamp(0.0, 50_000.0) as u64);
                                 if state.loss_history.len() > 100 {
                                     state.loss_history.remove(0);
                                 }
@@ -783,7 +781,7 @@ fn draw_ui(f: &mut Frame, s: &mut AppState) {
 fn draw_header(f: &mut Frame, area: Rect, s: &AppState) {
     let row = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(38), Constraint::Length(44)])
+        .constraints([Constraint::Min(38), Constraint::Length(46)])
         .split(area);
 
     let mode_badge = if !s.nn_attached {
@@ -830,44 +828,34 @@ fn draw_header(f: &mut Frame, area: Rect, s: &AppState) {
 
     let watt_str = if let Some(sys_w) = s.hw.system_watts {
         if let Some(cpu_w) = s.hw.primary_watts {
-            format!("SYS {sys_w:.1}W (CPU {cpu_w:.1}W)")
+            {
+                let _ = cpu_w;
+                format!("{sys_w:.1} W")
+            }
         } else {
-            format!("SYS {sys_w:.2}W")
+            format!("{sys_w:.1} W")
         }
     } else {
         s.hw.primary_watts
-            .map(|w| format!("{w:.2}W ({})", s.hw.primary_source))
+            .map(|w| format!("{w:.1} W"))
             .unwrap_or_else(|| "n/a".into())
     };
-    let temp_str = s
-        .hw
-        .hwmon
-        .cpu_temp_c
-        .map(|t| format!("{t:.0}°C"))
-        .unwrap_or_else(|| "—".into());
-    let bat_str = s
-        .hw
-        .battery
-        .as_ref()
-        .map(|b| {
-            let eta = s
-                .hw
-                .projected_hours
-                .map(|h| format!(" ~{h:.1}h"))
-                .unwrap_or_default();
-            format!("BAT {}%{eta}", b.capacity_pct)
-        })
-        .unwrap_or_else(|| "AC".into());
-
-    let therm_color = match s.thermal_policy {
-        ThermalPolicy::Silent => Color::LightCyan,
-        ThermalPolicy::Balanced => Color::DarkGray,
-        ThermalPolicy::Performance => Color::LightRed,
-    };
-    let therm_badge = Span::styled(
-        format!(" {} ", s.thermal_policy.label()),
-        Style::default().bg(therm_color).fg(Color::Black),
-    );
+    let temp_str =
+        s.hw.hwmon
+            .cpu_temp_c
+            .map(|t| format!("{t:.0}°C"))
+            .unwrap_or_else(|| "—".into());
+    let bat_str =
+        s.hw.battery
+            .as_ref()
+            .map(|b| {
+                let eta =
+                    s.hw.projected_hours
+                        .map(|h| format!(" ~{h:.1}h"))
+                        .unwrap_or_default();
+                format!("{}%{eta}", b.capacity_pct)
+            })
+            .unwrap_or_else(|| "AC".into());
 
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
@@ -880,22 +868,16 @@ fn draw_header(f: &mut Frame, area: Rect, s: &AppState) {
         Span::raw(" "),
         prof_badge,
         Span::raw(" "),
-        therm_badge,
-        Span::raw(" │ "),
+        Span::raw("  "),
         Span::styled(
             watt_str,
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" │ "),
+        Span::raw("  "),
         Span::styled(temp_str, Style::default().fg(Color::LightRed)),
-        Span::raw(" │ "),
-        Span::styled(
-            format!("DeepC {:.0}%", s.hw.deepest_cstate_pct),
-            Style::default().fg(Color::Cyan),
-        ),
-        Span::raw(" │ "),
+        Span::raw("  "),
         Span::raw(bat_str),
     ]))
     .block(Block::default().borders(Borders::ALL));
@@ -914,145 +896,81 @@ fn draw_header(f: &mut Frame, area: Rect, s: &AppState) {
     f.render_widget(tabs, row[1]);
 }
 
+fn dash<T: std::fmt::Display>(v: Option<T>, unit: &str) -> String {
+    v.map(|x| format!("{x}{unit}"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn label_val(label: &str, val: String) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<9}"), Style::default().fg(Color::DarkGray)),
+        Span::raw(val),
+    ])
+}
+
+fn panel(title: &str) -> Block<'static> {
+    Block::default()
+        .title(format!(" {title} "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+}
+
 fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(13), Constraint::Min(9)])
+        .constraints([
+            Constraint::Length(8),
+            Constraint::Min(8),
+            Constraint::Length(4),
+        ])
         .split(area);
 
     let top = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(rows[0]);
 
-    // Left top: Power & Thermals summary + Live Power Trace
-    let power_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(6), Constraint::Min(5)])
-        .split(top[0]);
-
-    let pkg = s
-        .hw
-        .rapl
-        .package_w
-        .map(|w| format!("{w:.2}W"))
-        .unwrap_or_else(|| "—".into());
-    let core = s
-        .hw
-        .rapl
-        .core_w
-        .map(|w| format!("{w:.2}W"))
-        .unwrap_or_else(|| "—".into());
-    let soc = s
-        .hw
-        .hwmon
-        .soc_power_w
-        .map(|w| format!("{w:.2}W"))
-        .unwrap_or_else(|| "—".into());
-    let bat_w = s
-        .hw
-        .battery
-        .as_ref()
-        .and_then(|b| b.power_w)
-        .map(|w| format!("{w:.2}W"))
-        .unwrap_or_else(|| "—".into());
-
-    let cpu_t = s
-        .hw
-        .hwmon
-        .cpu_temp_c
-        .map(|t| format!("{t:.1}°C"))
-        .unwrap_or_else(|| "—".into());
-    let gpu_t = s
-        .hw
-        .hwmon
-        .gpu_temp_c
-        .map(|t| format!("{t:.1}°C"))
-        .unwrap_or_else(|| "—".into());
-    let fan_s = s
-        .hw
-        .hwmon
-        .fan_rpm
-        .map(|r| format!("{r}rpm"))
-        .unwrap_or_else(|| "—".into());
-
-    let session_wh = s.session_joules / 3600.0;
-    let ab_line = if s.ab_on_n > 0 && s.ab_off_n > 0 {
+    // Power summary: one fact per line, only the essentials.
+    let power = match (s.hw.system_watts, s.hw.primary_watts) {
+        (Some(sys), Some(cpu)) => format!("{sys:.1} W   (CPU {cpu:.1} W)"),
+        (Some(sys), None) => format!("{sys:.1} W"),
+        (None, Some(cpu)) => format!("{cpu:.1} W   (CPU)"),
+        (None, None) => "—".into(),
+    };
+    let temp = format!(
+        "{}   Fan {}",
+        dash(s.hw.hwmon.cpu_temp_c.map(|t| format!("{t:.0}")), "°C"),
+        dash(s.hw.hwmon.fan_rpm, " rpm")
+    );
+    let clock = format!(
+        "{:.0} MHz   Active {:.0}%",
+        s.hw.avg_freq_mhz, s.hw.c0_active_pct
+    );
+    let last = if s.ab_on_n > 0 && s.ab_off_n > 0 {
         let on_w = s.ab_on_w_sum / s.ab_on_n as f64;
         let off_w = s.ab_off_w_sum / s.ab_off_n as f64;
-        let delta_pct = if off_w > 0.05 {
-            ((on_w - off_w) / off_w) * 100.0
+        let d = if off_w > 0.05 {
+            (on_w - off_w) / off_w * 100.0
         } else {
             0.0
         };
-        Line::from(vec![
-            Span::styled("Live A/B: ", Style::default().fg(Color::Cyan)),
-            Span::raw(format!("NN ON {on_w:.2}W vs OFF {off_w:.2}W (")),
-            Span::styled(
-                format!("{delta_pct:+.1}%"),
-                Style::default()
-                    .fg(if delta_pct <= 0.0 {
-                        Color::LightGreen
-                    } else {
-                        Color::LightRed
-                    })
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(")"),
+        label_val(
+            "NN A/B",
+            format!("{on_w:.2} W on vs {off_w:.2} W off ({d:+.1}%)"),
+        )
+    } else {
+        label_val("Session", format!("{:.3} Wh", s.session_joules / 3600.0))
+    };
+    f.render_widget(
+        Paragraph::new(vec![
+            label_val("Power", power),
+            label_val("Temp", temp),
+            label_val("CPU", clock),
+            last,
         ])
-    } else {
-        Line::from(format!(
-            "Session: {:.3} Wh ({:.0} J)  |  Platform: {}  |  Driver: {}",
-            session_wh,
-            s.session_joules,
-            s.hw.platform_profile.as_deref().unwrap_or("n/a"),
-            s.hw.scaling_driver
-        ))
-    };
-
-    let boost_s = s
-        .hw
-        .boost_enabled
-        .map(|b| if b { "ON" } else { "OFF" })
-        .unwrap_or("—");
-    let abm_s = s
-        .hw
-        .abm_level
-        .map(|l| format!("L{l}"))
-        .unwrap_or_else(|| "—".into());
-    let bl_s = s
-        .hw
-        .backlight_pct
-        .map(|b| format!("{b:.0}%"))
-        .unwrap_or_else(|| "—".into());
-    let power_line = if let Some(sys_w) = s.hw.system_watts {
-        let plat_s = s
-            .hw
-            .platform_watts
-            .map(|p| format!("{p:.2}W"))
-            .unwrap_or_else(|| "—".into());
-        format!("SYS(BAT0): {sys_w:.2}W  CPU(RAPL): {pkg}  Disp/Plat: {plat_s}  BL: {bl_s}")
-    } else {
-        format!("RAPL Pkg: {pkg}  Core: {core}  SoC: {soc}  Bat: {bat_w}  BL: {bl_s}")
-    };
-    let pinfo = Paragraph::new(vec![
-        Line::from(power_line),
-        Line::from(format!(
-            "Clocks: {:.0} MHz  Gov: {}  EPP: {}  Boost: {boost_s}  C0: {:.1}%",
-            s.hw.avg_freq_mhz, s.hw.governor, s.hw.epp, s.hw.c0_active_pct
-        )),
-        Line::from(format!(
-            "Thermals: CPU {cpu_t}  GPU {gpu_t}  Fan {fan_s}  ABM: {abm_s}  Idle: {}",
-            s.hw.cpuidle_governor
-        )),
-        ab_line,
-    ])
-    .block(
-        Block::default()
-            .title(" Hardware Power, Clocks & Thermals ")
-            .borders(Borders::ALL),
+        .block(panel("Power")),
+        top[0],
     );
-    f.render_widget(pinfo, power_chunks[0]);
 
     let avg_w = if s.watt_samples > 0 {
         s.watt_sum / s.watt_samples as f64
@@ -1070,156 +988,31 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
         Some(_) => Color::LightRed,
         None => Color::DarkGray,
     };
-    let spark = Sparkline::default()
-        .block(
-            Block::default()
-                .title(format!(
-                    " Live Power Trace (min {min_w:.1}W · avg {avg_w:.1}W · max {:.1}W) ",
-                    s.watt_max
-                ))
-                .borders(Borders::ALL),
-        )
-        .data(&s.watt_history)
-        .style(Style::default().fg(spark_color));
-    f.render_widget(spark, power_chunks[1]);
-
-    // Right top: NN Telemetry, CMA-ES, Zero-Throttle Proof
-    let nn_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(3),
-        ])
-        .split(top[1]);
-
-    let perf_ratio = (s.kstats.avg_perf / 1024.0).clamp(0.0, 1.0);
-    let perf_gauge = Gauge::default()
-        .block(
-            Block::default()
-                .title(" In-Kernel NN: cpuperf & Dynamic Timeslice ")
-                .borders(Borders::ALL),
-        )
-        .gauge_style(Style::default().fg(Color::Cyan))
-        .ratio(perf_ratio)
-        .label(format!(
-            "cpuperf {:.0}/1024 ({:.0}%)  ·  slice {:.2} ms",
-            s.kstats.avg_perf,
-            perf_ratio * 100.0,
-            s.kstats.avg_slice_ms
-        ));
-    f.render_widget(perf_gauge, nn_chunks[0]);
-
-    let pack_ratio = (s.kstats.pack_ratio_pct / 100.0).clamp(0.0, 1.0);
-    let pack_gauge = Gauge::default()
-        .block(
-            Block::default()
-                .title(" In-Kernel NN: Core Packing vs Spread ")
-                .borders(Borders::ALL),
-        )
-        .gauge_style(Style::default().fg(Color::LightGreen))
-        .ratio(pack_ratio)
-        .label(format!(
-            "PACK {:.0}% │ SPREAD {:.0}% (park {} · quar {})",
-            s.kstats.pack_ratio_pct,
-            (100.0 - s.kstats.pack_ratio_pct).clamp(0.0, 100.0),
-            s.kstats.parked_saves,
-            s.kstats.quarantined
-        ));
-    f.render_widget(pack_gauge, nn_chunks[1]);
-
-    let active_cma = s.bank.active();
-    let nn_lines = if s.nn_attached {
-        vec![Line::from(format!(
-            "[{}] Gen {} ({}/{}) σ={:.3} Best={:.2} Resid={:+.2}W Rej={}",
-            s.bank.active_regime.label(),
-            active_cma.generation,
-            active_cma.candidate_idx + 1,
-            active_cma.lambda(),
-            active_cma.sigma(),
-            if active_cma.best_loss.is_finite() {
-                active_cma.best_loss
-            } else {
-                0.0
-            },
-            active_cma.last_residual_w,
-            s.safety_rejections,
-        ))]
-    } else {
-        vec![Line::styled(
-            "Kernel NN inactive — run `sudo wattdog` to attach sched_ext 10->16->3 Q10 MLP",
-            Style::default().fg(Color::DarkGray),
-        )]
-    };
-    let nn_meta = Paragraph::new(nn_lines)
-        .block(
-            Block::default()
-                .title(" Multi-Regime Antithetic CMA-ES (Workload-Normalized) ")
-                .borders(Borders::ALL),
-        )
-        .wrap(Wrap { trim: true });
-    f.render_widget(nn_meta, nn_chunks[2]);
-
-    let p99_color = if s.kstats.p99_lat_us > active_cma.lat_budget_us {
-        Color::LightRed
-    } else if s.kstats.p99_lat_us > active_cma.lat_budget_us * 0.7 {
-        Color::Yellow
-    } else {
-        Color::LightGreen
-    };
-    let lat_line = Paragraph::new(vec![
-        Line::from(vec![
-            Span::raw(format!(
-                "p50={:.0}µs  p95={:.0}µs  ",
-                s.kstats.p50_lat_us, s.kstats.p95_lat_us
-            )),
-            Span::styled(
-                format!("p99={:.0}µs", s.kstats.p99_lat_us),
-                Style::default().fg(p99_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(format!(
-                " (budget {:.0}µs)  Guard={}",
-                active_cma.lat_budget_us, s.total_guard_trips
-            )),
-        ]),
-        Line::from(format!(
-            "NN/s: {}  Disp/s: {}  Wake/s: {}",
-            s.kstats.nn_inferences * 2,
-            s.kstats.dispatches * 2,
-            s.kstats.wakeups * 2
-        )),
-    ])
-    .block(
-        Block::default()
-            .title(" Zero-Throttle Proof (In-Kernel Histogram) ")
-            .borders(Borders::ALL),
+    f.render_widget(
+        Sparkline::default()
+            .block(panel(&format!(
+                "Power history  min {min_w:.1} · avg {avg_w:.1} · max {:.1} W",
+                s.watt_max
+            )))
+            .data(&s.watt_history)
+            .style(Style::default().fg(spark_color)),
+        top[1],
     );
-    f.render_widget(lat_line, nn_chunks[3]);
 
-    // Bottom split: C-State Breakdown + Loss Curve | Top Wakeup Offenders
-    let bottom = Layout::default()
+    // Middle: C-states | top processes
+    let mid = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(rows[1]);
-
-    let left_b = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(bottom[0]);
 
     let mut c_lines = vec![Line::from(vec![
         Span::styled(
-            format!("{:<8} {:5.1}%  ", "C0(act)", s.hw.c0_active_pct),
+            format!("{:<8}{:>5.1}% ", "Active", s.hw.c0_active_pct),
             Style::default().fg(Color::Yellow),
         ),
         Span::styled(
-            bar_str(s.hw.c0_active_pct, 16),
-            Style::default().fg(if s.hw.c0_active_pct > 50.0 {
-                Color::LightRed
-            } else {
-                Color::Yellow
-            }),
+            bar_str(s.hw.c0_active_pct, 14),
+            Style::default().fg(Color::Yellow),
         ),
     ])];
     for (idx, cs) in s.hw.cstates.iter().enumerate() {
@@ -1231,125 +1024,119 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
             Color::Cyan
         };
         c_lines.push(Line::from(vec![
-            Span::raw(format!("{:<8} {:5.1}%  ", cs.name, cs.pct)),
-            Span::styled(bar_str(cs.pct, 16), Style::default().fg(color)),
+            Span::raw(format!("{:<8}{:>5.1}% ", cs.name, cs.pct)),
+            Span::styled(bar_str(cs.pct, 14), Style::default().fg(color)),
         ]));
     }
-    let cpanel = Paragraph::new(c_lines).block(
-        Block::default()
-            .title(" CPU C-State Residency ")
-            .borders(Borders::ALL),
-    );
-    f.render_widget(cpanel, left_b[0]);
+    f.render_widget(Paragraph::new(c_lines).block(panel("Idle states")), mid[0]);
 
-    let loss_spark = Sparkline::default()
-        .block(
-            Block::default()
-                .title(format!(
-                    " CMA-ES Loss Curve (P_hat slope {:.1}W/cpu) ",
-                    s.bank.active().power_model.slope_w
-                ))
-                .borders(Borders::ALL),
-        )
-        .data(&s.loss_history)
-        .style(Style::default().fg(Color::LightGreen));
-    f.render_widget(loss_spark, left_b[1]);
-
-    // Top wakeup / power processes table with per-app estimated mW blame & quarantine %
     let cpu_w = s.hw.primary_watts.unwrap_or(4.0);
-    let (header_cells, table_rows): (Vec<&str>, Vec<Row>) =
-        if s.nn_attached && !s.kpids.is_empty() {
-            let tot_cpu: f64 = s.kpids.iter().map(|p| p.cpu_pct).sum::<f64>().max(1.0);
-            let r = s
-                .kpids
-                .iter()
-                .map(|p| {
-                    let est_mw = ((cpu_w * 1000.0) * (p.cpu_pct / tot_cpu)
-                        + p.wakeups_per_sec * 1.2)
-                        .min(cpu_w * 1000.0);
-                    Row::new(vec![
-                        Cell::from(p.pid.to_string()),
-                        Cell::from(p.comm.clone()),
-                        Cell::from(format!("{est_mw:.0}mW")),
-                        Cell::from(format!("{:.0}/s", p.wakeups_per_sec)),
-                        Cell::from(format!("{:.1}%", p.cpu_pct)),
-                        Cell::from(format!("{:.0}%/{:.0}%", p.pack_pct, p.quarantine_pct)),
-                    ])
-                })
-                .collect();
-            (
-                vec!["PID", "Command", "Est mW", "Wake/s", "CPU%", "Pk/Q%"],
-                r,
-            )
-        } else {
-            let tot_cpu: f64 = s
-                .hw
-                .top_procs
-                .iter()
-                .map(|p| p.cpu_pct)
-                .sum::<f64>()
-                .max(1.0);
-            let r = s
-                .hw
-                .top_procs
-                .iter()
-                .map(|p| {
-                    let est_mw = ((cpu_w * 1000.0) * (p.cpu_pct / tot_cpu)
-                        + p.wakeups_per_sec * 1.2)
-                        .min(cpu_w * 1000.0);
-                    Row::new(vec![
-                        Cell::from(p.pid.to_string()),
-                        Cell::from(p.comm.clone()),
-                        Cell::from(format!("{est_mw:.0}mW")),
-                        Cell::from(format!("{:.0}/s", p.wakeups_per_sec)),
-                        Cell::from(format!("{:.1}%", p.cpu_pct)),
-                        Cell::from("—"),
-                    ])
-                })
-                .collect();
-            (
-                vec!["PID", "Command", "Est mW", "CtxSw", "CPU%", "Pk/Q%"],
-                r,
-            )
-        };
+    let procs: Vec<(u32, String, f64, f64)> = if s.nn_attached && !s.kpids.is_empty() {
+        s.kpids
+            .iter()
+            .map(|p| (p.pid, p.comm.clone(), p.cpu_pct, p.wakeups_per_sec))
+            .collect()
+    } else {
+        s.hw.top_procs
+            .iter()
+            .map(|p| (p.pid, p.comm.clone(), p.cpu_pct, p.wakeups_per_sec))
+            .collect()
+    };
+    let tot_cpu: f64 = procs.iter().map(|p| p.2).sum::<f64>().max(1.0);
+    let table_rows: Vec<Row> = procs
+        .iter()
+        .map(|(pid, comm, cpu, wake)| {
+            let mw = ((cpu_w * 1000.0) * (cpu / tot_cpu) + wake * 1.2).min(cpu_w * 1000.0);
+            Row::new(vec![
+                Cell::from(comm.clone()),
+                Cell::from(format!("{mw:.0} mW")),
+                Cell::from(format!("{cpu:.1}%")),
+                Cell::from(pid.to_string()).style(Style::default().fg(Color::DarkGray)),
+            ])
+        })
+        .collect();
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Min(14),
+            Constraint::Length(9),
+            Constraint::Length(7),
+            Constraint::Length(8),
+        ],
+    )
+    .header(
+        Row::new(vec!["Process", "Power", "CPU", "PID"]).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .block(panel("Top power users   d: demote · u: undo"));
+    f.render_widget(table, mid[1]);
 
-    let widths = [
-        Constraint::Length(7),
-        Constraint::Min(14),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Length(7),
-        Constraint::Length(9),
-    ];
-    let table = Table::new(table_rows, widths)
-        .header(
-            Row::new(header_cells)
-                .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        )
-        .block(
-            Block::default()
-                .title(if s.nn_attached {
-                    " Top Power & Wakeup Offenders (eBPF · 'd' demote top / 'u' undo) "
-                } else {
-                    " Top Power & Wakeup Offenders (/proc · 'd' demote top / 'u' undo) "
-                })
-                .borders(Borders::ALL),
-        );
-    f.render_widget(table, bottom[1]);
+    // Bottom: scheduler status, 2 lines
+    let lines = if s.nn_attached {
+        let cma = s.bank.active();
+        let p99_color = if s.kstats.p99_lat_us > cma.lat_budget_us {
+            Color::LightRed
+        } else if s.kstats.p99_lat_us > cma.lat_budget_us * 0.7 {
+            Color::Yellow
+        } else {
+            Color::LightGreen
+        };
+        vec![
+            Line::from(vec![
+                Span::styled("Latency  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(format!(
+                    "p50 {:.0}µs  p95 {:.0}µs  ",
+                    s.kstats.p50_lat_us, s.kstats.p95_lat_us
+                )),
+                Span::styled(
+                    format!("p99 {:.0}µs", s.kstats.p99_lat_us),
+                    Style::default().fg(p99_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!("  (budget {:.0}µs)", cma.lat_budget_us)),
+            ]),
+            label_val(
+                "Learning",
+                format!(
+                    "{} regime · generation {} · pack {:.0}%",
+                    s.bank.active_regime.label(),
+                    cma.generation,
+                    s.kstats.pack_ratio_pct
+                ),
+            ),
+        ]
+    } else {
+        vec![Line::styled(
+            "Kernel scheduler not attached. Run `sudo wattdog` for NN scheduling.",
+            Style::default().fg(Color::DarkGray),
+        )]
+    };
+    f.render_widget(Paragraph::new(lines).block(panel("Scheduler")), rows[2]);
 }
 
 /// Tab 2: Live Per-Core Neural Heatmap (with CPPC ★ Golden Cores & V²·f Knee) + 18->20->4+skip NN X-Ray
 fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .constraints([Constraint::Min(6), Constraint::Length(9)])
         .split(area);
 
-    // Top: Per-Core Matrix (2 columns if >= 8 CPUs)
     let nr = s.topology.len().max(s.hw.per_cpu_freq_mhz.len());
     let mid = nr.div_ceil(2);
-    let max_pref = s.topology.iter().map(|t| t.prefcore_rank).max().unwrap_or(0);
-    let min_pref = s.topology.iter().map(|t| t.prefcore_rank).min().unwrap_or(0);
+    let max_pref = s
+        .topology
+        .iter()
+        .map(|t| t.prefcore_rank)
+        .max()
+        .unwrap_or(0);
+    let min_pref = s
+        .topology
+        .iter()
+        .map(|t| t.prefcore_rank)
+        .min()
+        .unwrap_or(0);
     let has_pref_tiers = max_pref > min_pref;
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -1362,43 +1149,17 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
             let topo = s.topology.get(cpu);
             let mhz = s.hw.per_cpu_freq_mhz.get(cpu).copied().unwrap_or(0.0);
             let kcpu = s.kstats.per_cpu.get(cpu);
-            let core_id = topo.map(|t| t.core_id).unwrap_or(cpu as u32);
-            let sib = topo.map(|t| t.smt_sibling).unwrap_or(-1);
-            let is_golden = has_pref_tiers
-                && topo.map(|t| t.prefcore_rank == max_pref).unwrap_or(false);
-
-            let (dot, dot_col, util, perf_s, bias_s, lat_s) = if let Some(kc) = kcpu {
-                let d = if kc.is_busy { "●" } else { "○" };
-                let dc = if kc.is_busy {
-                    Color::LightGreen
+            let is_golden =
+                has_pref_tiers && topo.map(|t| t.prefcore_rank == max_pref).unwrap_or(false);
+            let (dot, dot_col, util) = if let Some(kc) = kcpu {
+                if kc.is_busy {
+                    ("●", Color::LightGreen, kc.util_pct)
                 } else {
-                    Color::DarkGray
-                };
-                let b_str = if kc.last_pack_bias > 0 {
-                    format!("PACK{:+4}", kc.last_pack_bias)
-                } else {
-                    format!("SPRD{:+4}", kc.last_pack_bias)
-                };
-                (
-                    d,
-                    dc,
-                    kc.util_pct,
-                    format!("{:4}", kc.last_perf),
-                    b_str,
-                    format!("{:4}µs", kc.last_lat_us),
-                )
+                    ("○", Color::DarkGray, kc.util_pct)
+                }
             } else {
-                let est_util = (mhz / 4500.0 * 100.0).clamp(0.0, 100.0);
-                (
-                    "·",
-                    Color::Cyan,
-                    est_util,
-                    " n/a".into(),
-                    "   —    ".into(),
-                    "   —  ".into(),
-                )
+                ("·", Color::Cyan, (mhz / 4500.0 * 100.0).clamp(0.0, 100.0))
             };
-
             let bar_col = if util > 75.0 {
                 Color::LightRed
             } else if util > 35.0 {
@@ -1406,59 +1167,38 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
             } else {
                 Color::Cyan
             };
-            let sib_tag = if sib >= 0 {
-                format!("C{core_id:02}")
-            } else {
-                format!("P{core_id:02}")
-            };
-
-            let star_span = if is_golden {
-                Span::styled("★", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-            } else {
-                Span::raw(" ")
-            };
-
             lines.push(Line::from(vec![
-                Span::styled(format!("{dot}"), Style::default().fg(dot_col)),
-                star_span,
-                Span::raw(format!("cpu{cpu:02}({sib_tag}) ")),
-                Span::styled(bar_str(util, 10), Style::default().fg(bar_col)),
-                Span::raw(format!(" {:4.0}MHz ", mhz)),
-                Span::styled(format!("p:{perf_s} "), Style::default().fg(Color::Cyan)),
+                Span::styled(dot, Style::default().fg(dot_col)),
                 Span::styled(
-                    format!("{bias_s} "),
-                    Style::default().fg(if bias_s.starts_with("PACK") {
-                        Color::LightGreen
-                    } else {
-                        Color::Yellow
-                    }),
+                    if is_golden { "★" } else { " " },
+                    Style::default().fg(Color::Yellow),
                 ),
-                Span::raw(lat_s),
+                Span::raw(format!("CPU {cpu:<3}")),
+                Span::styled(bar_str(util, 12), Style::default().fg(bar_col)),
+                Span::raw(format!(" {mhz:>5.0} MHz")),
             ]));
         }
-        let knee_tag = s
-            .calibrated_knee_mhz
-            .map(|m| format!(" · Knee {m}MHz"))
-            .unwrap_or_default();
-        let star_tag = if has_pref_tiers { " · ★Golden" } else { "" };
         let title = if panel_idx == 0 {
-            format!(" Per-Core Matrix (0..{}{star_tag}) ", mid.saturating_sub(1))
+            let star = if has_pref_tiers {
+                "  ★ = fastest cores"
+            } else {
+                ""
+            };
+            format!("Cores{star}")
         } else {
-            format!(" Per-Core Matrix ({mid}..{}{knee_tag}) ", nr.saturating_sub(1))
+            s.calibrated_knee_mhz
+                .map(|m| format!("Efficiency knee {m} MHz"))
+                .unwrap_or_else(|| "Cores".into())
         };
-        f.render_widget(
-            Paragraph::new(lines).block(Block::default().title(title).borders(Borders::ALL)),
-            cols[panel_idx],
-        );
+        f.render_widget(Paragraph::new(lines).block(panel(&title)), cols[panel_idx]);
     }
 
-    // Bottom: Live In-Kernel Residual Neural Network X-Ray (18 Inputs -> 20 ReLU Hidden -> 4 Outputs + W_skip)
+    // Bottom: NN decisions + strongest inputs
     let xray = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(rows[1]);
 
-    // Use real live kernel features if attached, else synthesize live host telemetry features
     let feat: [i32; NN_IN] = if s.nn_attached && s.kstats.nn_inferences > 0 {
         s.kstats.avg_feat
     } else {
@@ -1489,133 +1229,63 @@ fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
             512,
         ]
     };
-
     let detail = s.active_weights.infer_detailed(feat);
 
-    // 20 Q10 inputs rendered cleanly in 2 compact columns of 10 (with ▲/▼ arrows for velocity inputs!)
-    let mut feat_lines = Vec::with_capacity(10);
-    for row_idx in 0..10 {
-        let a = row_idx;
-        let b = row_idx + 10;
-        let pa = (feat[a] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
-        let pb = (feat[b] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
-        let (b_val_str, b_val_col) = if b == 16 || b == 17 {
-            if feat[b] > 560 {
-                (format!("▲{:3}", feat[b]), Color::LightRed)
-            } else if feat[b] < 464 {
-                (format!("▼{:3}", feat[b]), Color::LightGreen)
-            } else {
-                (format!("─{:3}", feat[b]), Color::Cyan)
-            }
-        } else {
-            (format!("{:4}", feat[b]), Color::Reset)
-        };
-        feat_lines.push(Line::from(vec![
-            Span::styled(format!("{:<10}", FEATURE_NAMES[a]), Style::default().fg(Color::Cyan)),
-            Span::styled(bar_str(pa, 6), Style::default().fg(Color::Yellow)),
-            Span::raw(format!(" {:4} │ ", feat[a])),
-            Span::styled(format!("{:<10}", FEATURE_NAMES[b]), Style::default().fg(Color::Cyan)),
-            Span::styled(bar_str(pb, 6), Style::default().fg(Color::Yellow)),
-            Span::styled(format!(" {b_val_str}"), Style::default().fg(b_val_col)),
-        ]));
-    }
-    let feat_title = if s.nn_attached {
-        " Live Kernel NN Inputs (20 Q10 + Recurrent) "
-    } else {
-        " Synthesized Host NN Inputs (20 Q10 + Recurrent) "
-    };
-    f.render_widget(
-        Paragraph::new(feat_lines).block(Block::default().title(feat_title).borders(Borders::ALL)),
-        xray[0],
-    );
-
-    // Hidden layer (12 SwiGLU-Q10 Bilinear Gated Pairs in 2 columns of 6) + 5 outputs
-    let mut hid_lines = Vec::new();
-    for row_idx in 0..6 {
-        let a = row_idx;
-        let b = row_idx + 6;
-        let va = detail.hidden[a];
-        let vb = detail.hidden[b];
-        let ga = (detail.gates[a] as f64 / 1024.0 * 100.0).round() as u32;
-        let gb = (detail.gates[b] as f64 / 1024.0 * 100.0).round() as u32;
-        let pa = (va as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
-        let pb = (vb as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
-        let ca = if va > 50 {
-            Color::LightGreen
-        } else {
-            Color::DarkGray
-        };
-        let cb = if vb > 50 {
-            Color::LightGreen
-        } else {
-            Color::DarkGray
-        };
-        hid_lines.push(Line::from(vec![
-            Span::styled(format!("{:<10} ", HIDDEN_NAMES[a]), Style::default().fg(ca)),
-            Span::styled(bar_str(pa, 5), Style::default().fg(ca)),
-            Span::raw(format!(" {:3}@{:>3}%│", va, ga)),
-            Span::styled(format!("{:<10} ", HIDDEN_NAMES[b]), Style::default().fg(cb)),
-            Span::styled(bar_str(pb, 5), Style::default().fg(cb)),
-            Span::raw(format!(" {:3}@{:>3}%", vb, gb)),
-        ]));
-    }
     let (pmin, pmax, _, smin, smax) = s.profile.bounds(s.lat_budget_us);
     let nr_cpus = s.topology.len().max(2) as u32;
     let raw_perf = (detail.out[0] + 512).clamp(0, 1024) as u32;
     let mapped_perf = pmin + ((raw_perf * (pmax - pmin)) >> 10);
     let raw_slice = (detail.out[2] + 512).clamp(0, 1024) as u64;
-    let mapped_slice_ms = (smin + (((smax - smin) * raw_slice) >> 10)) as f64 / 1000.0;
+    let slice_ms = (smin + (((smax - smin) * raw_slice) >> 10)) as f64 / 1000.0;
     let raw_cl = (detail.out[3] + 512).clamp(0, 1024) as u32;
     let cl_cpus = (2 + ((raw_cl * nr_cpus.saturating_sub(2) + 512) >> 10)).clamp(2, nr_cpus);
     let urg = detail.out[4].clamp(-1024, 1024);
-    let route_str = if detail.out[1] > 0 { "PACK" } else { "SPREAD" };
+    let route = if detail.out[1] > 0 {
+        "pack onto few cores"
+    } else {
+        "spread across cores"
+    };
+    let urg_s = if urg > 200 {
+        "high"
+    } else if urg < -200 {
+        "low"
+    } else {
+        "normal"
+    };
 
-    hid_lines.push(Line::from(""));
-    hid_lines.push(Line::from(vec![
-        Span::styled(
-            "OUT -> ",
-            Style::default()
-                .fg(Color::LightMagenta)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("perf={mapped_perf} "),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{route_str}({:+}) ", detail.out[1]),
-            Style::default()
-                .fg(if detail.out[1] > 0 {
-                    Color::LightGreen
-                } else {
-                    Color::Yellow
-                })
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("sl={mapped_slice_ms:.1}ms cl={cl_cpus}/{nr_cpus} "),
-            Style::default().fg(Color::White),
-        ),
-        Span::styled(
-            format!("urg={urg:+}"),
-            Style::default()
-                .fg(if urg > 200 {
-                    Color::LightRed
-                } else if urg < -200 {
-                    Color::DarkGray
-                } else {
-                    Color::Cyan
-                })
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
+    let decisions = vec![
+        label_val("Speed", format!("{mapped_perf} / 1024")),
+        label_val("Placement", route.into()),
+        label_val("Timeslice", format!("{slice_ms:.1} ms")),
+        label_val("Cores", format!("{cl_cpus} of {nr_cpus}")),
+        label_val("Urgency", urg_s.into()),
+    ];
+    let dec_title = if s.nn_attached {
+        "NN decisions (live)"
+    } else {
+        "NN decisions (simulated)"
+    };
+    f.render_widget(Paragraph::new(decisions).block(panel(dec_title)), xray[0]);
 
+    let mut idx: Vec<usize> = (0..NN_IN).collect();
+    idx.sort_by_key(|&i| std::cmp::Reverse(feat[i].abs()));
+    let inputs: Vec<Line> = idx
+        .iter()
+        .take(5)
+        .map(|&i| {
+            let pct = (feat[i] as f64 / 1024.0 * 100.0).clamp(0.0, 100.0);
+            Line::from(vec![
+                Span::styled(
+                    format!("{:<12}", FEATURE_NAMES[i]),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(bar_str(pct, 12), Style::default().fg(Color::Yellow)),
+                Span::raw(format!(" {:>4}", feat[i])),
+            ])
+        })
+        .collect();
     f.render_widget(
-        Paragraph::new(hid_lines).block(
-            Block::default()
-                .title(" SwiGLU-Q10 Brain X-Ray: 12 Gated Pairs (h@gate%) -> 5 Outputs ")
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(inputs).block(panel("Strongest NN inputs")),
         xray[1],
     );
 }
@@ -1660,7 +1330,7 @@ fn draw_latency(f: &mut Frame, area: Rect, s: &AppState) {
         .block(
             Block::default()
                 .title(format!(
-                    " Live In-Kernel Wakeup-to-Run Latency Histogram (µs / ms) · Budget: {:.0} µs (use [ / ] to tune live) ",
+                    " Wakeup latency · budget {:.0} µs · [ / ] to adjust ",
                     budget_us
                 ))
                 .borders(Borders::ALL),
@@ -1673,23 +1343,15 @@ fn draw_latency(f: &mut Frame, area: Rect, s: &AppState) {
 
     let summary = Paragraph::new(vec![
         Line::from(format!(
-            "Current Window: p50={:.0}µs  p95={:.0}µs  p99={:.0}µs   |   Total Dispatches: {}   Total NN Inferences: {}",
-            s.kstats.p50_lat_us,
-            s.kstats.p95_lat_us,
-            s.kstats.p99_lat_us,
-            s.total_dispatches,
-            s.total_inferences
+            "p50 {:.0}µs   p95 {:.0}µs   p99 {:.0}µs",
+            s.kstats.p50_lat_us, s.kstats.p95_lat_us, s.kstats.p99_lat_us
         )),
         Line::from(format!(
-            "Hard Guardrail Trips: {}   Preempt Kicks: {}   CMA-ES Safety Rejections: {}",
-            s.total_guard_trips, s.total_preempt_kicks, s.safety_rejections
+            "Guard trips {}   Safety rejections {}",
+            s.total_guard_trips, s.safety_rejections
         )),
     ])
-    .block(
-        Block::default()
-            .title(" Guardrail & Scheduler Counters ")
-            .borders(Borders::ALL),
-    );
+    .block(panel("Summary"));
     f.render_widget(summary, rows[1]);
 
     let traces = Layout::default()
@@ -1700,7 +1362,7 @@ fn draw_latency(f: &mut Frame, area: Rect, s: &AppState) {
     let p50_spark = Sparkline::default()
         .block(
             Block::default()
-                .title(" Rolling p50 Latency (µs) ")
+                .title(" p50 over time (µs) ")
                 .borders(Borders::ALL),
         )
         .data(&s.p50_history)
@@ -1710,7 +1372,7 @@ fn draw_latency(f: &mut Frame, area: Rect, s: &AppState) {
     let p99_spark = Sparkline::default()
         .block(
             Block::default()
-                .title(" Rolling p99 Latency (µs) ")
+                .title(" p99 over time (µs) ")
                 .borders(Borders::ALL),
         )
         .data(&s.p99_history)
@@ -1761,8 +1423,11 @@ fn draw_optimize(f: &mut Frame, area: Rect, s: &mut AppState) {
     let opt_count = s.tweaks.iter().filter(|t| t.safe && !t.is_optimal).count();
     let table = Table::new(rows, widths)
         .header(
-            Row::new(vec!["Status", "Cat", "Hardware Knob", "Current", "Target"])
-                .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Row::new(vec!["Status", "Cat", "Hardware Knob", "Current", "Target"]).style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
         )
         .row_highlight_style(
             Style::default()
@@ -1774,7 +1439,7 @@ fn draw_optimize(f: &mut Frame, area: Rect, s: &mut AppState) {
         .block(
             Block::default()
                 .title(format!(
-                    " Hardware Sysfs Power Audit ({opt_count} safe tweaks · ↑/↓ select · Enter apply one · 'a' apply all · 'r' restore) "
+                    " Power settings · {opt_count} can be tuned · ↑/↓ Enter a r "
                 ))
                 .borders(Borders::ALL),
         );
@@ -1827,7 +1492,7 @@ fn draw_footer(f: &mut Frame, area: Rect, s: &AppState) {
     let lines = vec![
         Line::styled(&s.status_msg, Style::default().fg(Color::LightGreen)),
         Line::styled(
-            " [1-4/Tab] Views  [p] Profile  [f] Fan/Therm  [e] Endurance  [t] Train  [d/u] Demote  [a/r] Sysfs  [?] Help  [q] Quit",
+            " 1-4 tabs · p profile · f fan · ? help · q quit",
             Style::default().fg(Color::DarkGray),
         ),
     ];

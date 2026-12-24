@@ -12,7 +12,7 @@ use std::hint::black_box;
 use std::mem::MaybeUninit;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -138,8 +138,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             quarantine_enabled: true,
             nn_enabled: true,
         };
-        let mut sched =
-            WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_bank[1], &cfg)?;
+        let mut sched = WattdogScheduler::attach(&mut open_obj, nr_cpus, &trained_bank[1], &cfg)?;
         let mut dvfs = DynamicDvfsController::with_options(
             !opts.nn_only,
             true,
@@ -226,7 +225,11 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
         let stock_first = r % 2 == 0;
         let run_stock = |tel: &mut TelemetryReader| -> Vec<WorkloadResult> {
             if !opts.json {
-                println!("[round {}/{}] Measuring Stock Linux (EEVDF)...", r + 1, rounds);
+                println!(
+                    "[round {}/{}] Measuring Stock Linux (EEVDF)...",
+                    r + 1,
+                    rounds
+                );
             }
             run_suite(tel, opts.duration_secs, nr_cpus, !opts.json, None)
         };
@@ -472,7 +475,11 @@ impl<'a, 'obj> LiveBenchCtx<'a, 'obj> {
         } else {
             ks.per_cpu.iter().map(|c| c.util_pct).sum::<f64>() / ks.per_cpu.len() as f64
         };
-        let eff_perf = if ks.nn_inferences > 0 { ks.avg_perf } else { 160.0 };
+        let eff_perf = if ks.nn_inferences > 0 {
+            ks.avg_perf
+        } else {
+            160.0
+        };
         self.dvfs.update(
             self.profile,
             ThermalPolicy::Balanced,
@@ -501,42 +508,62 @@ fn run_suite(
     if let Some(ctx) = live.as_deref_mut() {
         ctx.activate_regime(0);
     }
-    out.push(measure_workload(tel, "idle", verbose, live.as_deref_mut(), || {
-        thread::sleep(dur);
-        0.0
-    }));
+    out.push(measure_workload(
+        tel,
+        "idle",
+        verbose,
+        live.as_deref_mut(),
+        || {
+            thread::sleep(dur);
+            0.0
+        },
+    ));
 
     // 2. Interactive periodic bursts (Regime 1: InteractiveMixed)
     if let Some(ctx) = live.as_deref_mut() {
         ctx.activate_regime(1);
     }
-    out.push(measure_workload(tel, "interactive-burst", verbose, live.as_deref_mut(), || {
-        run_interactive_probe(dur, 4)
-    }));
+    out.push(measure_workload(
+        tel,
+        "interactive-burst",
+        verbose,
+        live.as_deref_mut(),
+        || run_interactive_probe(dur, 4),
+    ));
 
     // 3. IPC ping-pong (Regime 0: IdleLight)
     if let Some(ctx) = live.as_deref_mut() {
         ctx.activate_regime(0);
     }
-    out.push(measure_workload(tel, "ipc-pingpong", verbose, live.as_deref_mut(), || {
-        run_ipc_pingpong(dur)
-    }));
+    out.push(measure_workload(
+        tel,
+        "ipc-pingpong",
+        verbose,
+        live.as_deref_mut(),
+        || run_ipc_pingpong(dur),
+    ));
 
     // 4. Parallel compute throughput (Regime 2: ComputeHeavy)
     if let Some(ctx) = live.as_deref_mut() {
         ctx.activate_regime(2);
     }
     let threads = (nr_cpus / 2).clamp(2, 8);
-    out.push(measure_workload(tel, "compute-fixed", verbose, live.as_deref_mut(), || {
-        run_fixed_compute(threads, 450_000_000);
-        0.0
-    }));
+    out.push(measure_workload(
+        tel,
+        "compute-fixed",
+        verbose,
+        live.as_deref_mut(),
+        || {
+            run_fixed_compute(threads, 450_000_000);
+            0.0
+        },
+    ));
 
     // 5. Mixed background batch + foreground interactive latency probe (Regime 1: InteractiveMixed)
     if let Some(ctx) = live.as_deref_mut() {
         ctx.activate_regime(1);
     }
-    out.push(measure_workload(tel, "mixed-bg+ui", verbose, live.as_deref_mut(), || {
+    out.push(measure_workload(tel, "mixed-bg+ui", verbose, live, || {
         let stop = Arc::new(AtomicBool::new(false));
         let mut bg = Vec::new();
         for t in 0..threads.min(4) {
@@ -640,7 +667,9 @@ fn run_interactive_probe(duration: Duration, threads: usize) -> f64 {
 
                 let b0 = Instant::now();
                 while b0.elapsed() < Duration::from_micros(180) {
-                    acc = acc.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+                    acc = acc
+                        .wrapping_mul(2862933555777941757)
+                        .wrapping_add(3037000493);
                 }
                 black_box(acc);
             }
@@ -680,10 +709,10 @@ fn run_ipc_pingpong(duration: Duration) -> f64 {
     let mut rtts_us = Vec::with_capacity(4096);
     while start.elapsed() < duration {
         let t0 = Instant::now();
-        if tx_a.send(t0).is_ok() {
-            if let Ok(ts) = rx_a.recv_timeout(Duration::from_millis(50)) {
-                rtts_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
-            }
+        if tx_a.send(t0).is_ok()
+            && let Ok(ts) = rx_a.recv_timeout(Duration::from_millis(50))
+        {
+            rtts_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
         }
         thread::sleep(Duration::from_micros(400));
     }
@@ -858,7 +887,9 @@ pub fn run_silicon_trainer(
         let _ = sweep_dvfs.set_calibration_freq_pct(0.70);
         run_fixed_compute(threads, 40_000_000);
 
-        println!("Silicon V²·f Knee Sweep (finding minimum-EDP speed-per-Joule ceiling on live RAPL):");
+        println!(
+            "Silicon V²·f Knee Sweep (finding minimum-EDP speed-per-Joule ceiling on live RAPL):"
+        );
         for (idx, &pct) in sweep_pts.iter().enumerate() {
             let khz = sweep_dvfs.set_calibration_freq_pct(pct);
             thread::sleep(Duration::from_millis(40));
@@ -1022,7 +1053,9 @@ pub fn run_silicon_trainer(
 }
 
 fn print_markdown(report: &BenchReport) {
-    println!("| Workload | Stock W | Wattdog W | Energy Δ | Wall Time Δ | EDP Δ | Deep-C Δ | p99 Latency |");
+    println!(
+        "| Workload | Stock W | Wattdog W | Energy Δ | Wall Time Δ | EDP Δ | Deep-C Δ | p99 Latency |"
+    );
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");
     for r in &report.comparisons {
         println!(

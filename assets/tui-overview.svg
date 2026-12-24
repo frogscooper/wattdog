@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="540" viewBox="0 0 940 540" role="img" aria-label="sudo wattdog — 1:Overview · AMD Ryzen 7 PRO 5850U (16 CPUs)">
+  <defs><style>
+    .mono { font: 13.5px "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .mono-b { font: 700 13.5px "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .mono-sm { font: 12.5px "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .title { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #8b949e; }
+  </style></defs>
+  <rect width="940" height="540" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.2"/>
+  <path d="M 0 12 Q 0 0 12 0 L 928 0 Q 940 0 940 12 L 940 34 L 0 34 Z" fill="#161b22"/>
+  <line x1="0" y1="34" x2="940" y2="34" stroke="#30363d" stroke-width="1"/>
+  <circle cx="20" cy="17" r="5.5" fill="#ff5f56"/>
+  <circle cx="38" cy="17" r="5.5" fill="#ffbd2e"/>
+  <circle cx="56" cy="17" r="5.5" fill="#27c93f"/>
+  <text x="470.0" y="21.5" text-anchor="middle" class="title">sudo wattdog — 1:Overview · AMD Ryzen 7 PRO 5850U (16 CPUs)</text>
+  <rect x="18" y="48" width="516" height="46" rx="3" fill="#0d1117" stroke="#8b949e" stroke-width="1.2"/>
+  <rect x="540" y="48" width="382" height="46" rx="3" fill="#0d1117" stroke="#8b949e" stroke-width="1.2"/>
+  <text x="30" y="76" class="mono-b" fill="#56d364">WATTDOG</text>
+  <rect x="98" y="60" width="102" height="22" rx="2" fill="#3fb950"/>
+  <text x="149" y="76" text-anchor="middle" class="mono-b" fill="#0d1117">NN · LEARN</text>
+  <rect x="208" y="60" width="92" height="22" rx="2" fill="#3fb950"/>
+  <text x="254" y="76" text-anchor="middle" class="mono-b" fill="#0d1117">ENDURANCE</text>
+  <text x="316" y="76" class="mono-b" fill="#e3b341">6.4 W</text>
+  <text x="372" y="76" class="mono" fill="#ff7b72">43°C</text>
+  <text x="420" y="76" class="mono" fill="#e6edf3">84% ~9.1h</text>
+  <text x="587.8" y="76" text-anchor="middle" class="mono-b" fill="#56d364">1:Overview</text>
+  <line x1="635.5" y1="59" x2="635.5" y2="83" stroke="#484f58" stroke-width="1"/>
+  <text x="683.2" y="76" text-anchor="middle" class="mono" fill="#e6edf3">2:Cores&amp;NN</text>
+  <line x1="731.0" y1="59" x2="731.0" y2="83" stroke="#484f58" stroke-width="1"/>
+  <text x="778.8" y="76" text-anchor="middle" class="mono" fill="#e6edf3">3:Latency</text>
+  <line x1="826.5" y1="59" x2="826.5" y2="83" stroke="#484f58" stroke-width="1"/>
+  <text x="874.2" y="76" text-anchor="middle" class="mono" fill="#e6edf3">4:Optimize</text>
+  <text x="22" y="502" class="mono-sm" fill="#56d364">[Idle/Light] CMA-ES gen 6 | best 2.74 | σ=0.084 | resid -0.94W</text>
+  <text x="22" y="522" class="mono-sm" fill="#7d8590">1-4 tabs · p profile · f fan · ? help · q quit</text>
+  <rect x="18" y="104" width="370" height="126" rx="3" fill="#0d1117" stroke="#484f58" stroke-width="1.2"/>
+  <rect x="28" y="96" width="53.5" height="15" fill="#0d1117"/>
+  <text x="35" y="108" class="mono-sm" fill="#7d8590">Power</text>
+  <text x="32" y="134" class="mono" fill="#7d8590">Power</text>
+  <text x="112" y="134" class="mono" fill="#e6edf3">6.4 W   (CPU 2.8 W)</text>
+  <text x="32" y="158" class="mono" fill="#7d8590">Temp</text>
+  <text x="112" y="158" class="mono" fill="#e6edf3">43°C   Fan 0 rpm</text>
+  <text x="32" y="182" class="mono" fill="#7d8590">CPU</text>
+  <text x="112" y="182" class="mono" fill="#e6edf3">1140 MHz   Active 4.2%</text>
+  <text x="32" y="206" class="mono" fill="#7d8590">Session</text>
+  <text x="112" y="206" class="mono" fill="#e6edf3">0.412 Wh</text>
+  <rect x="396" y="104" width="526" height="126" rx="3" fill="#0d1117" stroke="#484f58" stroke-width="1.2"/>
+  <rect x="406" y="96" width="369.5" height="15" fill="#0d1117"/>
+  <text x="413" y="108" class="mono-sm" fill="#7d8590">Power history  min 5.9 · avg 6.5 · max 11.2 W</text>
+  <rect x="408.0" y="196.4" width="7.2" height="21.6" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="416.4" y="191.8" width="7.2" height="26.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="424.7" y="193.3" width="7.2" height="24.7" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="433.1" y="194.9" width="7.2" height="23.1" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="441.5" y="171.8" width="7.2" height="46.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="449.8" y="150.2" width="7.2" height="67.8" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="458.2" y="128.6" width="7.2" height="89.4" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="466.6" y="137.9" width="7.2" height="80.1" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="474.9" y="164.1" width="7.2" height="53.9" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="483.3" y="156.4" width="7.2" height="61.6" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="491.7" y="168.7" width="7.2" height="49.3" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="500.0" y="185.6" width="7.2" height="32.4" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="508.4" y="179.5" width="7.2" height="38.5" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="516.8" y="174.9" width="7.2" height="43.1" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="525.1" y="190.3" width="7.2" height="27.7" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="533.5" y="196.4" width="7.2" height="21.6" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="541.9" y="199.5" width="7.2" height="18.5" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="550.2" y="198.0" width="7.2" height="20.0" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="558.6" y="201.0" width="7.2" height="17.0" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="567.0" y="194.9" width="7.2" height="23.1" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="575.3" y="199.5" width="7.2" height="18.5" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="583.7" y="202.6" width="7.2" height="15.4" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="592.1" y="204.1" width="7.2" height="13.9" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="600.4" y="201.0" width="7.2" height="17.0" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="608.8" y="202.6" width="7.2" height="15.4" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="617.2" y="199.5" width="7.2" height="18.5" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="625.5" y="196.4" width="7.2" height="21.6" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="633.9" y="201.0" width="7.2" height="17.0" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="642.3" y="204.1" width="7.2" height="13.9" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="650.6" y="205.7" width="7.2" height="12.3" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="659.0" y="202.6" width="7.2" height="15.4" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="667.4" y="198.0" width="7.2" height="20.0" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="675.7" y="204.1" width="7.2" height="13.9" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="684.1" y="205.7" width="7.2" height="12.3" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="692.5" y="207.2" width="7.2" height="10.8" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="700.8" y="204.1" width="7.2" height="13.9" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="709.2" y="205.7" width="7.2" height="12.3" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="717.6" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="725.9" y="207.2" width="7.2" height="10.8" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="734.3" y="205.7" width="7.2" height="12.3" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="742.7" y="207.2" width="7.2" height="10.8" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="751.0" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="759.4" y="210.3" width="7.2" height="7.7" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="767.8" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="776.1" y="207.2" width="7.2" height="10.8" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="784.5" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="792.9" y="205.7" width="7.2" height="12.3" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="801.2" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="809.6" y="210.3" width="7.2" height="7.7" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="818.0" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="826.3" y="207.2" width="7.2" height="10.8" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="834.7" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="843.1" y="210.3" width="7.2" height="7.7" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="851.4" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="859.8" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="868.2" y="210.3" width="7.2" height="7.7" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="876.5" y="207.2" width="7.2" height="10.8" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="884.9" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="893.3" y="210.3" width="7.2" height="7.7" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="901.6" y="208.8" width="7.2" height="9.2" rx="1" fill="#56d364" opacity="0.92"/>
+  <rect x="18" y="242" width="352" height="152" rx="3" fill="#0d1117" stroke="#484f58" stroke-width="1.2"/>
+  <rect x="28" y="234" width="100.9" height="15" fill="#0d1117"/>
+  <text x="35" y="246" class="mono-sm" fill="#7d8590">Idle states</text>
+  <text x="32" y="274" class="mono" fill="#e3b341">Active</text>
+  <text x="142" y="274" text-anchor="end" class="mono" fill="#e3b341">4.2%</text>
+  <rect x="154" y="263" width="198" height="13" rx="2" fill="#21262d"/>
+  <rect x="154" y="263" width="8.3" height="13" rx="2" fill="#e3b341"/>
+  <text x="32" y="299" class="mono" fill="#e6edf3">POLL</text>
+  <text x="142" y="299" text-anchor="end" class="mono" fill="#e6edf3">0.0%</text>
+  <rect x="154" y="288" width="198" height="13" rx="2" fill="#21262d"/>
+  <text x="32" y="324" class="mono" fill="#e6edf3">C1</text>
+  <text x="142" y="324" text-anchor="end" class="mono" fill="#e6edf3">1.8%</text>
+  <rect x="154" y="313" width="198" height="13" rx="2" fill="#21262d"/>
+  <rect x="154" y="313" width="3.6" height="13" rx="2" fill="#39c5cf"/>
+  <text x="32" y="349" class="mono" fill="#e6edf3">C2</text>
+  <text x="142" y="349" text-anchor="end" class="mono" fill="#e6edf3">6.4%</text>
+  <rect x="154" y="338" width="198" height="13" rx="2" fill="#21262d"/>
+  <rect x="154" y="338" width="12.7" height="13" rx="2" fill="#39c5cf"/>
+  <text x="32" y="374" class="mono" fill="#e6edf3">C3</text>
+  <text x="142" y="374" text-anchor="end" class="mono" fill="#e6edf3">87.6%</text>
+  <rect x="154" y="363" width="198" height="13" rx="2" fill="#21262d"/>
+  <rect x="154" y="363" width="173.4" height="13" rx="2" fill="#56d364"/>
+  <rect x="378" y="242" width="544" height="152" rx="3" fill="#0d1117" stroke="#484f58" stroke-width="1.2"/>
+  <rect x="388" y="234" width="306.3" height="15" fill="#0d1117"/>
+  <text x="395" y="246" class="mono-sm" fill="#7d8590">Top power users   d: demote · u: undo</text>
+  <text x="392" y="271" class="mono-b" fill="#39c5cf">Process</text>
+  <text x="732" y="271" text-anchor="end" class="mono-b" fill="#39c5cf">Power</text>
+  <text x="816" y="271" text-anchor="end" class="mono-b" fill="#39c5cf">CPU</text>
+  <text x="906" y="271" text-anchor="end" class="mono-b" fill="#39c5cf">PID</text>
+  <line x1="390" y1="278" x2="910" y2="278" stroke="#21262d" stroke-width="1"/>
+  <text x="392" y="300" class="mono" fill="#e6edf3">firefox</text>
+  <text x="732" y="300" text-anchor="end" class="mono" fill="#e6edf3">1180 mW</text>
+  <text x="816" y="300" text-anchor="end" class="mono" fill="#e6edf3">2.1%</text>
+  <text x="906" y="300" text-anchor="end" class="mono" fill="#7d8590">18422</text>
+  <text x="392" y="324" class="mono" fill="#e6edf3">Hyprland</text>
+  <text x="732" y="324" text-anchor="end" class="mono" fill="#e6edf3">620 mW</text>
+  <text x="816" y="324" text-anchor="end" class="mono" fill="#e6edf3">1.1%</text>
+  <text x="906" y="324" text-anchor="end" class="mono" fill="#7d8590">1204</text>
+  <text x="392" y="348" class="mono" fill="#e6edf3">pipewire</text>
+  <text x="732" y="348" text-anchor="end" class="mono" fill="#e6edf3">210 mW</text>
+  <text x="816" y="348" text-anchor="end" class="mono" fill="#e6edf3">0.4%</text>
+  <text x="906" y="348" text-anchor="end" class="mono" fill="#7d8590">1488</text>
+  <text x="392" y="372" class="mono" fill="#e6edf3">kitty</text>
+  <text x="732" y="372" text-anchor="end" class="mono" fill="#e6edf3">145 mW</text>
+  <text x="816" y="372" text-anchor="end" class="mono" fill="#e6edf3">0.3%</text>
+  <text x="906" y="372" text-anchor="end" class="mono" fill="#7d8590">9410</text>
+  <rect x="18" y="406" width="904" height="68" rx="3" fill="#0d1117" stroke="#484f58" stroke-width="1.2"/>
+  <rect x="28" y="398" width="85.1" height="15" fill="#0d1117"/>
+  <text x="35" y="410" class="mono-sm" fill="#7d8590">Scheduler</text>
+  <text x="32" y="436" class="mono" fill="#7d8590">Latency</text>
+  <text x="112" y="436" class="mono" fill="#e6edf3">p50 18µs   p95 92µs   </text>
+  <text x="298" y="436" class="mono-b" fill="#56d364">p99 165µs</text>
+  <text x="388" y="436" class="mono" fill="#e6edf3">(budget 2000µs)</text>
+  <text x="32" y="459" class="mono" fill="#7d8590">Learning</text>
+  <text x="112" y="459" class="mono" fill="#e6edf3">Idle/Light regime · generation 6 · pack 91%</text>
+</svg>

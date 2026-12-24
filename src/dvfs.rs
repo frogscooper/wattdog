@@ -184,13 +184,15 @@ impl DynamicDvfsController {
     pub fn set_calibration_freq_pct(&mut self, pct: f64) -> u64 {
         let _ = self.apply_platform_profile("balanced");
         let _ = self.apply_boost(true);
-        let _ = self.apply_epp("balance_power");
+        self.apply_epp("balance_power");
         let raw = (self.hw_max_khz as f64 * pct.clamp(0.45, 1.0)).round() as u64;
         let q = if pct >= 0.99 {
             self.hw_max_khz
         } else {
-            ((raw / 100_000) * 100_000)
-                .clamp(self.hw_min_khz.max(1_200_000).min(self.hw_max_khz), self.hw_max_khz)
+            ((raw / 100_000) * 100_000).clamp(
+                self.hw_min_khz.max(1_200_000).min(self.hw_max_khz),
+                self.hw_max_khz,
+            )
         };
         let _ = self.apply_asymmetric_max_freq_khz(q, q);
         q
@@ -203,17 +205,18 @@ impl DynamicDvfsController {
         let intel_st = Path::new("/sys/devices/system/cpu/intel_pstate/status");
 
         if amd_st.exists() {
-            if let Some(cur) = read_trimmed(amd_st.to_string_lossy().as_ref()) {
-                if cur != "guided" && self.write_tracked(amd_st, "guided").is_err() {
-                    return false;
-                }
+            if let Some(cur) = read_trimmed(amd_st.to_string_lossy().as_ref())
+                && cur != "guided"
+                && self.write_tracked(amd_st, "guided").is_err()
+            {
+                return false;
             }
-        } else if intel_st.exists() {
-            if let Some(cur) = read_trimmed(intel_st.to_string_lossy().as_ref()) {
-                if cur != "passive" && self.write_tracked(intel_st, "passive").is_err() {
-                    return false;
-                }
-            }
+        } else if intel_st.exists()
+            && let Some(cur) = read_trimmed(intel_st.to_string_lossy().as_ref())
+            && cur != "passive"
+            && self.write_tracked(intel_st, "passive").is_err()
+        {
+            return false;
         }
 
         let avail =
@@ -256,12 +259,10 @@ impl DynamicDvfsController {
             if let (Some(hw), Some(cur)) = (
                 read_trimmed(min_hw.to_string_lossy().as_ref()),
                 read_trimmed(min_set.to_string_lossy().as_ref()),
-            ) {
-                if let (Ok(hw_n), Ok(cur_n)) = (hw.parse::<u64>(), cur.parse::<u64>()) {
-                    if cur_n > hw_n {
-                        let _ = self.write_tracked(&min_set, &hw);
-                    }
-                }
+            ) && let (Ok(hw_n), Ok(cur_n)) = (hw.parse::<u64>(), cur.parse::<u64>())
+                && cur_n > hw_n
+            {
+                let _ = self.write_tracked(&min_set, &hw);
             }
         }
     }
@@ -342,8 +343,8 @@ impl DynamicDvfsController {
                     // During sustained compute, lift low-power STAPM clamp to `balanced` while
                     // scaling_max_freq holds the calibrated minimum-EDP V²·f knee (~68-74%):
                     // delivers near-stock compute speed while saving ~30-38% Joules & ~25% EDP!
-                    let compute_sprint = !low_battery_reserve
-                        && (c0_active_pct > 28.0 || nn_avg_perf > 480.0);
+                    let compute_sprint =
+                        !low_battery_reserve && (c0_active_pct > 28.0 || nn_avg_perf > 480.0);
                     let epp = if compute_sprint || (!low_battery_reserve && guard_trips > 0) {
                         "balance_power"
                     } else {
@@ -417,8 +418,10 @@ impl DynamicDvfsController {
         // - Performance profile or ThermalPolicy::Performance: 100% uncapped turbo.
         let quantize_khz = |pct: f64| -> Option<u64> {
             let raw = (self.hw_max_khz as f64 * pct).round() as u64;
-            let q = ((raw / 100_000) * 100_000)
-                .clamp(self.hw_min_khz.max(1_200_000).min(self.hw_max_khz), self.hw_max_khz);
+            let q = ((raw / 100_000) * 100_000).clamp(
+                self.hw_min_khz.max(1_200_000).min(self.hw_max_khz),
+                self.hw_max_khz,
+            );
             if q < self.hw_max_khz { Some(q) } else { None }
         };
         let (nn_anchor_cap_khz, nn_other_cap_khz) = if effective == PowerProfile::Performance
@@ -500,40 +503,32 @@ impl DynamicDvfsController {
         };
         let target_anchor_khz = combine_cap(nn_anchor_cap_khz, thermal_cap_khz);
         let target_other_khz = combine_cap(nn_other_cap_khz, thermal_cap_khz);
-        if self.last_anchor_max_khz != Some(target_anchor_khz)
-            || self.last_other_max_khz != Some(target_other_khz)
+        if (self.last_anchor_max_khz != Some(target_anchor_khz)
+            || self.last_other_max_khz != Some(target_other_khz))
+            && self.apply_asymmetric_max_freq_khz(target_anchor_khz, target_other_khz)
         {
-            if self.apply_asymmetric_max_freq_khz(target_anchor_khz, target_other_khz) {
-                self.last_anchor_max_khz = Some(target_anchor_khz);
-                self.last_other_max_khz = Some(target_other_khz);
-            }
+            self.last_anchor_max_khz = Some(target_anchor_khz);
+            self.last_other_max_khz = Some(target_other_khz);
         }
 
         if desired_epp != self.last_epp {
             self.apply_epp(desired_epp);
             self.last_epp = desired_epp.to_string();
         }
-        if self.last_boost != Some(desired_boost) {
-            if self.apply_boost(desired_boost) {
-                self.last_boost = Some(desired_boost);
-            }
+        if self.last_boost != Some(desired_boost) && self.apply_boost(desired_boost) {
+            self.last_boost = Some(desired_boost);
         }
-        if desired_platform != self.last_platform {
-            if self.apply_platform_profile(desired_platform) {
-                self.last_platform = desired_platform.to_string();
-            }
+        if desired_platform != self.last_platform && self.apply_platform_profile(desired_platform) {
+            self.last_platform = desired_platform.to_string();
         }
-        if self.last_abm != desired_abm {
-            if let Some(lvl) = desired_abm {
-                if self.apply_abm(lvl) {
-                    self.last_abm = Some(lvl);
-                }
-            }
+        if self.last_abm != desired_abm
+            && let Some(lvl) = desired_abm
+            && self.apply_abm(lvl)
+        {
+            self.last_abm = Some(lvl);
         }
-        if desired_dpm != self.last_dpm {
-            if self.apply_gpu_dpm(desired_dpm) {
-                self.last_dpm = desired_dpm.to_string();
-            }
+        if desired_dpm != self.last_dpm && self.apply_gpu_dpm(desired_dpm) {
+            self.last_dpm = desired_dpm.to_string();
         }
         let desired_gpu_lvl = if effective == PowerProfile::Endurance
             || (effective != PowerProfile::Performance
@@ -544,10 +539,8 @@ impl DynamicDvfsController {
         } else {
             "auto"
         };
-        if desired_gpu_lvl != self.last_gpu_lvl {
-            if self.apply_gpu_lvl(desired_gpu_lvl) {
-                self.last_gpu_lvl = desired_gpu_lvl.to_string();
-            }
+        if desired_gpu_lvl != self.last_gpu_lvl && self.apply_gpu_lvl(desired_gpu_lvl) {
+            self.last_gpu_lvl = desired_gpu_lvl.to_string();
         }
 
         let calibrated_knee_mhz = self.calibrated_knee_pct.map(|p| {
@@ -585,8 +578,8 @@ impl DynamicDvfsController {
         let span = self.hw_max_khz.saturating_sub(floor_khz) as f64;
         let raw_khz = self.hw_max_khz as f64 - frac * span;
         // Quantize to 100 MHz steps to avoid noisy sysfs writes
-        let quantized = ((raw_khz / 100_000.0).round() as u64 * 100_000)
-            .clamp(floor_khz, self.hw_max_khz);
+        let quantized =
+            ((raw_khz / 100_000.0).round() as u64 * 100_000).clamp(floor_khz, self.hw_max_khz);
         if quantized >= self.hw_max_khz {
             None
         } else {
@@ -653,7 +646,8 @@ impl DynamicDvfsController {
 
     fn apply_platform_profile(&mut self, target: &str) -> bool {
         let p = Path::new("/sys/firmware/acpi/platform_profile");
-        let choices = read_trimmed("/sys/firmware/acpi/platform_profile_choices").unwrap_or_default();
+        let choices =
+            read_trimmed("/sys/firmware/acpi/platform_profile_choices").unwrap_or_default();
         let chosen = if choices.split_whitespace().any(|c| c == target) {
             target
         } else if target == "low-power" && choices.split_whitespace().any(|c| c == "quiet") {
@@ -698,10 +692,10 @@ impl DynamicDvfsController {
     }
 
     fn write_tracked(&mut self, path: &Path, val: &str) -> std::io::Result<()> {
-        if !self.originals.contains_key(path) {
-            if let Some(prev) = read_trimmed(path.to_string_lossy().as_ref()) {
-                self.originals.insert(path.to_path_buf(), prev);
-            }
+        if !self.originals.contains_key(path)
+            && let Some(prev) = read_trimmed(path.to_string_lossy().as_ref())
+        {
+            self.originals.insert(path.to_path_buf(), prev);
         }
         fs::write(path, format!("{val}\n"))
     }
@@ -769,88 +763,84 @@ fn try_downshift_internal_panel_60hz() -> Option<DisplayHzRestore> {
     }
 
     // 1. Hyprland (`hyprctl monitors -j`)
-    if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
-        if out.status.success() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                if let Some(arr) = val.as_array() {
-                    for mon in arr {
-                        let name = mon.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        if !name.starts_with("eDP") {
-                            continue;
-                        }
-                        let hz = mon
-                            .get("refreshRate")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(60.0);
-                        let w = mon.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let h = mon.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let scale = mon.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                        if hz > 65.0 && w > 0 && h > 0 {
-                            let orig = format!("{name},{w}x{h}@{hz:.2},auto,{scale:.2}");
-                            let low = format!("{name},{w}x{h}@60,auto,{scale:.2}");
-                            if Command::new("hyprctl")
-                                .args(["keyword", "monitor", &low])
-                                .status()
-                                .map(|s| s.success())
-                                .unwrap_or(false)
-                            {
-                                return Some(DisplayHzRestore {
-                                    backend: "hyprctl",
-                                    output: name.to_string(),
-                                    original_mode: orig,
-                                });
-                            }
-                        }
-                    }
+    if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output()
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(arr) = val.as_array()
+    {
+        for mon in arr {
+            let name = mon.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if !name.starts_with("eDP") {
+                continue;
+            }
+            let hz = mon
+                .get("refreshRate")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(60.0);
+            let w = mon.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+            let h = mon.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+            let scale = mon.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            if hz > 65.0 && w > 0 && h > 0 {
+                let orig = format!("{name},{w}x{h}@{hz:.2},auto,{scale:.2}");
+                let low = format!("{name},{w}x{h}@60,auto,{scale:.2}");
+                if Command::new("hyprctl")
+                    .args(["keyword", "monitor", &low])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+                {
+                    return Some(DisplayHzRestore {
+                        backend: "hyprctl",
+                        output: name.to_string(),
+                        original_mode: orig,
+                    });
                 }
             }
         }
     }
 
     // 2. wlroots / Sway (`wlr-randr --json`)
-    if let Ok(out) = Command::new("wlr-randr").arg("--json").output() {
-        if out.status.success() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                if let Some(arr) = val.as_array() {
-                    for mon in arr {
-                        let name = mon.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        if !name.starts_with("eDP") {
-                            continue;
-                        }
-                        if let Some(modes) = mon.get("modes").and_then(|v| v.as_array()) {
-                            let cur = modes.iter().find(|m| {
-                                m.get("current").and_then(|v| v.as_bool()).unwrap_or(false)
-                            });
-                            if let Some(cur) = cur {
-                                let w = cur.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let h = cur.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let hz = cur.get("refresh").and_then(|v| v.as_f64()).unwrap_or(60.0);
-                                if hz > 65.0 && w > 0 && h > 0 {
-                                    let has_60 = modes.iter().any(|m| {
-                                        m.get("width").and_then(|v| v.as_u64()) == Some(w)
-                                            && m.get("height").and_then(|v| v.as_u64()) == Some(h)
-                                            && m.get("refresh")
-                                                .and_then(|v| v.as_f64())
-                                                .map(|r| (58.0..=62.0).contains(&r))
-                                                .unwrap_or(false)
-                                    });
-                                    if has_60 {
-                                        let target = format!("{w}x{h}@60Hz");
-                                        let orig = format!("{w}x{h}@{hz:.2}Hz");
-                                        if Command::new("wlr-randr")
-                                            .args(["--output", name, "--mode", &target])
-                                            .status()
-                                            .map(|s| s.success())
-                                            .unwrap_or(false)
-                                        {
-                                            return Some(DisplayHzRestore {
-                                                backend: "wlr-randr",
-                                                output: name.to_string(),
-                                                original_mode: orig,
-                                            });
-                                        }
-                                    }
-                                }
+    if let Ok(out) = Command::new("wlr-randr").arg("--json").output()
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(arr) = val.as_array()
+    {
+        for mon in arr {
+            let name = mon.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if !name.starts_with("eDP") {
+                continue;
+            }
+            if let Some(modes) = mon.get("modes").and_then(|v| v.as_array()) {
+                let cur = modes
+                    .iter()
+                    .find(|m| m.get("current").and_then(|v| v.as_bool()).unwrap_or(false));
+                if let Some(cur) = cur {
+                    let w = cur.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let h = cur.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let hz = cur.get("refresh").and_then(|v| v.as_f64()).unwrap_or(60.0);
+                    if hz > 65.0 && w > 0 && h > 0 {
+                        let has_60 = modes.iter().any(|m| {
+                            m.get("width").and_then(|v| v.as_u64()) == Some(w)
+                                && m.get("height").and_then(|v| v.as_u64()) == Some(h)
+                                && m.get("refresh")
+                                    .and_then(|v| v.as_f64())
+                                    .map(|r| (58.0..=62.0).contains(&r))
+                                    .unwrap_or(false)
+                        });
+                        if has_60 {
+                            let target = format!("{w}x{h}@60Hz");
+                            let orig = format!("{w}x{h}@{hz:.2}Hz");
+                            if Command::new("wlr-randr")
+                                .args(["--output", name, "--mode", &target])
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false)
+                            {
+                                return Some(DisplayHzRestore {
+                                    backend: "wlr-randr",
+                                    output: name.to_string(),
+                                    original_mode: orig,
+                                });
                             }
                         }
                     }

@@ -168,12 +168,11 @@ pub fn default_config_path() -> PathBuf {
 
 impl WattdogConfig {
     pub fn load_or_default(path: &Path) -> Self {
-        if path.exists() {
-            if let Ok(text) = fs::read_to_string(path) {
-                if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
-                    return cfg;
-                }
-            }
+        if path.exists()
+            && let Ok(text) = fs::read_to_string(path)
+            && let Ok(cfg) = serde_json::from_str::<Self>(&text)
+        {
+            return cfg;
         }
         Self::default()
     }
@@ -268,11 +267,7 @@ impl AppPolicySync {
         let mut active_heavy: Option<String> = None;
 
         for e in entries.flatten() {
-            let Some(pid) = e
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<u32>().ok())
-            else {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
             let Ok(comm_raw) = fs::read_to_string(e.path().join("comm")) else {

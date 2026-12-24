@@ -1,0 +1,83 @@
+name: Bug Report
+description: Report a crash, BPF verifier error, power regression, or unexpected behavior in wattdog.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please include your environment details and `wattdog diagnose` output so we can reproduce quickly.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue, expected behavior, and exact command you ran.
+      placeholder: |
+        Ran `sudo wattdog endurance --run` and got...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: wattdog version
+      description: Output of `wattdog --version`.
+      placeholder: "wattdog 0.8.0"
+    validations:
+      required: true
+
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel version
+      description: Output of `uname -r` (and confirm `ls /sys/kernel/sched_ext` exists if using the scheduler).
+      placeholder: "6.14.2-arch1-1"
+    validations:
+      required: true
+
+  - type: input
+    id: cpu
+    attributes:
+      label: CPU & Laptop/System Model
+      placeholder: "AMD Ryzen 7 PRO 5850U (ThinkPad T14 Gen 2)"
+    validations:
+      required: true
+
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution
+      placeholder: "Arch Linux / Ubuntu 25.04 / Fedora 42"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: power-source
+    attributes:
+      label: Power source
+      options:
+        - AC
+        - Battery
+        - Both
+        - N/A (Desktop)
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnose
+    attributes:
+      label: "`wattdog diagnose` output"
+      description: Paste the output of `wattdog diagnose` (no root required).
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / BPF verifier logs
+      description: Any stack trace, error message, or relevant `dmesg` lines.
+      render: text
+    validations:
+      required: false

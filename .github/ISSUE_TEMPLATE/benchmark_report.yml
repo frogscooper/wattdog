@@ -1,0 +1,86 @@
+name: Benchmark Report
+description: Share interleaved Stock EEVDF vs wattdog benchmark results for your CPU or laptop.
+title: "[Bench]: "
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing hardware benchmarks! Please run **2 interleaved rounds** for clean measurements:
+        ```bash
+        sudo ./target/release/wattdog bench --profile endurance --nn-only --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown
+        sudo ./target/release/wattdog bench --profile endurance --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown
+        ```
+
+  - type: input
+    id: cpu
+    attributes:
+      label: CPU & System Model
+      placeholder: "Intel Core Ultra 7 155H (Framework Laptop 13)"
+    validations:
+      required: true
+
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel version & Distro
+      placeholder: "6.14.2 · Fedora 42"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: wattdog version / commit
+      placeholder: "v0.8.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: power-source
+    attributes:
+      label: Power source during benchmark
+      options:
+        - AC
+        - Battery
+        - Both (separate runs pasted below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: trained
+    attributes:
+      label: Were NN weights trained on this CPU?
+      options:
+        - Built-in prior (no training)
+        - Trained with `wattdog train`
+        - Both
+    validations:
+      required: true
+
+  - type: textarea
+    id: nn-only
+    attributes:
+      label: Pure NN results (`--nn-only --markdown`)
+      description: Paste the Markdown table output from `wattdog bench --nn-only --markdown`.
+      render: markdown
+    validations:
+      required: false
+
+  - type: textarea
+    id: closed-loop
+    attributes:
+      label: Closed-loop results (`--markdown`)
+      description: Paste the Markdown table output from `wattdog bench --markdown`.
+      render: markdown
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional notes
+      description: Ambient workload, TDP limits, calibrated V²f knee %, kernel fast-path counters, etc.
+      render: text
+    validations:
+      required: false
