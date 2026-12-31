@@ -842,7 +842,33 @@ pub fn read_u64(path: &Path) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn read_boost_enabled() -> Option<bool> {
+pub fn read_cpu_temp_c() -> Option<f64> {
+    read_hwmon().cpu_temp_c
+}
+
+pub fn read_cpu_model() -> String {
+    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+        for key in ["model name", "Model", "Hardware"] {
+            for line in cpuinfo.lines() {
+                if let Some((lhs, rhs)) = line.split_once(':')
+                    && lhs.trim() == key
+                {
+                    let val = rhs.trim();
+                    if !val.is_empty() {
+                        return val.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+pub fn read_kernel_release() -> String {
+    read_trimmed("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into())
+}
+
+pub fn read_boost_enabled() -> Option<bool> {
     if let Some(v) = read_trimmed("/sys/devices/system/cpu/cpufreq/boost") {
         return Some(v == "1");
     }
@@ -852,7 +878,7 @@ fn read_boost_enabled() -> Option<bool> {
     None
 }
 
-fn read_abm_level() -> Option<u8> {
+pub fn read_abm_level() -> Option<u8> {
     let entries = fs::read_dir("/sys/class/drm").ok()?;
     for e in entries.flatten() {
         let p = e.path();

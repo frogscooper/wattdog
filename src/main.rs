@@ -44,7 +44,7 @@ use crate::tui::{TuiOptions, run_tui};
 #[command(
     name = "wattdog",
     version,
-    about = "In-kernel sched_ext eBPF neural network (10->16->3 Q10) + hardware power profiler & optimizer"
+    about = "In-kernel sched_ext eBPF Recurrent SwiGLU-Q10 neural network + hardware power profiler & optimizer"
 )]
 struct Cli {
     /// Path to saved NN weight profile JSON
@@ -243,6 +243,22 @@ enum Commands {
         /// Emit machine-readable JSON report
         #[arg(long)]
         json: bool,
+
+        /// Benchmark a real-world shell command instead of the built-in 5-workload suite (e.g. "cargo build --release")
+        #[arg(long)]
+        cmd: Option<String>,
+
+        /// Unmeasured setup command run before each --cmd round (e.g. "cargo clean")
+        #[arg(long)]
+        prepare_cmd: Option<String>,
+
+        /// Override the baseline column label in output tables (e.g. "EEVDF + TLP" or "scx_lavd")
+        #[arg(long)]
+        baseline_label: Option<String>,
+
+        /// Launch another sched_ext scheduler as the baseline during baseline rounds (e.g. "scx_lavd --autopower")
+        #[arg(long)]
+        baseline_scx: Option<String>,
     },
 
     /// Print persistent udev rules + systemd unit(s) for safe hardware tuning
@@ -946,6 +962,10 @@ fn main() -> Result<()> {
             nn_only,
             markdown,
             json,
+            cmd,
+            prepare_cmd,
+            baseline_label,
+            baseline_scx,
         } => {
             let (bank, _, calibrated_knee_pct) = load_or_prior_bank(&weights_path);
             let save_path = if save_weights {
@@ -967,6 +987,10 @@ fn main() -> Result<()> {
                 save_weights_path: save_path,
                 markdown,
                 json,
+                custom_cmd: cmd.as_deref(),
+                prepare_cmd: prepare_cmd.as_deref(),
+                baseline_label: baseline_label.as_deref(),
+                baseline_scx_cmd: baseline_scx.as_deref(),
             })
         }
 

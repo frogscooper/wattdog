@@ -5,22 +5,234 @@
 //! Measures real hardware Watts (RAPL/Battery/hwmon), Total Joules, Wall Time,
 //! Energy-Delay Product (EDP = Joules * Wall Time), Deep-C %, and p99 Latency.
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use libbpf_rs::OpenObject;
 use serde::Serialize;
+use std::fmt::Write as _;
 use std::hint::black_box;
+use std::io::Read;
 use std::mem::MaybeUninit;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::ThermalPolicy;
 use crate::dvfs::DynamicDvfsController;
-use crate::nn::{EvalMetrics, NnWeights, OnlineCmaEs, PowerProfile};
+use crate::nn::{EvalMetrics, NnWeights, OnlineCmaEs, PowerProfile, WorkloadRegime};
 use crate::scheduler::{SchedulerConfig, WattdogScheduler};
-use crate::telemetry::TelemetryReader;
+use crate::telemetry::{
+    TelemetryReader, read_abm_level, read_boost_enabled, read_cpu_model, read_cpu_temp_c,
+    read_kernel_release, read_trimmed, read_u64,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SysfsState {
+    pub scaling_driver: String,
+    pub governor: String,
+    pub epp: String,
+    pub boost_enabled: Option<bool>,
+    pub scaling_min_khz: Option<u64>,
+    pub scaling_max_khz_range: Option<(u64, u64)>,
+    pub cpuidle_governor: String,
+    pub platform_profile: Option<String>,
+    pub abm_level: Option<u8>,
+}
+
+impl SysfsState {
+    pub fn capture_live(nr_cpus: usize) -> Self {
+        let mut min_khz: Option<u64> = None;
+        let mut max_lo: Option<u64> = None;
+        let mut max_hi: Option<u64> = None;
+        for cpu in 0..nr_cpus {
+            let min_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_min_freq");
+            if let Some(v) = read_u64(Path::new(&min_path)) {
+                min_khz = Some(min_khz.map_or(v, |cur| cur.min(v)));
+            }
+            let max_path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_max_freq");
+            if let Some(v) = read_u64(Path::new(&max_path)) {
+                max_lo = Some(max_lo.map_or(v, |cur| cur.min(v)));
+                max_hi = Some(max_hi.map_or(v, |cur| cur.max(v)));
+            }
+        }
+        Self {
+            scaling_driver: read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver")
+                .unwrap_or_else(|| "unknown".into()),
+            governor: read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+                .unwrap_or_else(|| "unknown".into()),
+            epp: read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
+                .unwrap_or_else(|| "n/a".into()),
+            boost_enabled: read_boost_enabled(),
+            scaling_min_khz: min_khz,
+            scaling_max_khz_range: max_lo.zip(max_hi),
+            cpuidle_governor: read_trimmed("/sys/devices/system/cpu/cpuidle/current_governor")
+                .unwrap_or_else(|| "unknown".into()),
+            platform_profile: read_trimmed("/sys/firmware/acpi/platform_profile"),
+            abm_level: read_abm_level(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SysfsDiff {
+    pub knob: String,
+    pub before: String,
+    pub during: String,
+    pub after: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SysfsAudit {
+    pub nn_only: bool,
+    pub baseline: SysfsState,
+    pub during_wattdog: SysfsState,
+    pub after_wattdog: SysfsState,
+    pub diffs: Vec<SysfsDiff>,
+    pub unchanged_during_run: bool,
+    pub restored_cleanly: bool,
+}
+
+fn fmt_opt_bool(v: Option<bool>) -> String {
+    match v {
+        Some(true) => "on".into(),
+        Some(false) => "off".into(),
+        None => "n/a".into(),
+    }
+}
+
+fn fmt_opt_khz(v: Option<u64>) -> String {
+    v.map(|k| format!("{} MHz", k / 1000))
+        .unwrap_or_else(|| "n/a".into())
+}
+
+fn fmt_opt_khz_range(v: Option<(u64, u64)>) -> String {
+    match v {
+        Some((lo, hi)) if lo == hi => format!("{} MHz", lo / 1000),
+        Some((lo, hi)) => format!("{}–{} MHz", lo / 1000, hi / 1000),
+        None => "n/a".into(),
+    }
+}
+
+fn fmt_opt_str(v: &Option<String>) -> String {
+    v.clone().unwrap_or_else(|| "n/a".into())
+}
+
+fn fmt_opt_u8(v: Option<u8>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "n/a".into())
+}
+
+pub fn audit_sysfs(
+    nn_only: bool,
+    baseline: SysfsState,
+    during_wattdog: SysfsState,
+    after_wattdog: SysfsState,
+) -> SysfsAudit {
+    let mut diffs = Vec::new();
+    let mut check = |knob: &str, before: String, during: String, after: String| {
+        if before != during || before != after {
+            diffs.push(SysfsDiff {
+                knob: knob.to_string(),
+                before,
+                during,
+                after,
+            });
+        }
+    };
+    check(
+        "scaling_driver",
+        baseline.scaling_driver.clone(),
+        during_wattdog.scaling_driver.clone(),
+        after_wattdog.scaling_driver.clone(),
+    );
+    check(
+        "governor",
+        baseline.governor.clone(),
+        during_wattdog.governor.clone(),
+        after_wattdog.governor.clone(),
+    );
+    check(
+        "epp",
+        baseline.epp.clone(),
+        during_wattdog.epp.clone(),
+        after_wattdog.epp.clone(),
+    );
+    check(
+        "boost",
+        fmt_opt_bool(baseline.boost_enabled),
+        fmt_opt_bool(during_wattdog.boost_enabled),
+        fmt_opt_bool(after_wattdog.boost_enabled),
+    );
+    check(
+        "scaling_min_freq",
+        fmt_opt_khz(baseline.scaling_min_khz),
+        fmt_opt_khz(during_wattdog.scaling_min_khz),
+        fmt_opt_khz(after_wattdog.scaling_min_khz),
+    );
+    check(
+        "scaling_max_freq",
+        fmt_opt_khz_range(baseline.scaling_max_khz_range),
+        fmt_opt_khz_range(during_wattdog.scaling_max_khz_range),
+        fmt_opt_khz_range(after_wattdog.scaling_max_khz_range),
+    );
+    check(
+        "cpuidle_governor",
+        baseline.cpuidle_governor.clone(),
+        during_wattdog.cpuidle_governor.clone(),
+        after_wattdog.cpuidle_governor.clone(),
+    );
+    check(
+        "platform_profile",
+        fmt_opt_str(&baseline.platform_profile),
+        fmt_opt_str(&during_wattdog.platform_profile),
+        fmt_opt_str(&after_wattdog.platform_profile),
+    );
+    check(
+        "abm_level",
+        fmt_opt_u8(baseline.abm_level),
+        fmt_opt_u8(during_wattdog.abm_level),
+        fmt_opt_u8(after_wattdog.abm_level),
+    );
+    let unchanged_during_run = baseline == during_wattdog;
+    let restored_cleanly = baseline == after_wattdog;
+    SysfsAudit {
+        nn_only,
+        baseline,
+        during_wattdog,
+        after_wattdog,
+        diffs,
+        unchanged_during_run,
+        restored_cleanly,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchEnv {
+    pub cpu_model: String,
+    pub kernel_release: String,
+    pub nr_cpus: usize,
+    pub power_state: String,
+    pub power_source: String,
+    pub start_temp_c: Option<f64>,
+    pub end_temp_c: Option<f64>,
+    pub backlight_pct: Option<f64>,
+    pub wifi_power_save: Option<bool>,
+    pub baseline_label: String,
+    pub nn_only: bool,
+    pub guided_dvfs: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkloadSpread {
+    pub watts_std: f64,
+    pub watts_min: f64,
+    pub watts_max: f64,
+    pub joules_std: f64,
+    pub wall_secs_std: f64,
+    pub p99_lat_us_std: f64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkloadResult {
@@ -32,6 +244,8 @@ pub struct WorkloadResult {
     pub edp: f64,
     pub c3_pct: f64,
     pub p99_lat_us: f64,
+    pub peak_temp_c: Option<f64>,
+    pub batt_wh_delta: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +253,8 @@ pub struct BenchComparison {
     pub workload: String,
     pub stock: WorkloadResult,
     pub wattdog: WorkloadResult,
+    pub stock_spread: Option<WorkloadSpread>,
+    pub wattdog_spread: Option<WorkloadSpread>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -65,6 +281,8 @@ pub struct BenchReport {
     pub profile: PowerProfile,
     pub rounds: usize,
     pub duration_secs: u64,
+    pub env: BenchEnv,
+    pub sysfs_audit: SysfsAudit,
     pub comparisons: Vec<BenchComparison>,
     pub kernel: KernelBenchSummary,
 }
@@ -83,32 +301,180 @@ pub struct BenchOptions<'a> {
     pub save_weights_path: Option<&'a Path>,
     pub markdown: bool,
     pub json: bool,
+    pub custom_cmd: Option<&'a str>,
+    pub prepare_cmd: Option<&'a str>,
+    pub baseline_label: Option<&'a str>,
+    pub baseline_scx_cmd: Option<&'a str>,
+}
+
+struct BaselineScxGuard {
+    child: Child,
+    ops_name: String,
+    exited: bool,
+}
+
+impl BaselineScxGuard {
+    fn start(cmd: &str) -> Result<Self> {
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("failed to launch baseline sched_ext command: {cmd}"))?;
+
+        let mut guard = Self {
+            child,
+            ops_name: String::new(),
+            exited: false,
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Some(status) = guard.child.try_wait()? {
+                guard.exited = true;
+                let mut err_buf = String::new();
+                if let Some(mut se) = guard.child.stderr.take() {
+                    let _ = se.read_to_string(&mut err_buf);
+                }
+                let detail = err_buf.trim();
+                if detail.is_empty() {
+                    bail!("baseline sched_ext command `{cmd}` exited early with {status}");
+                }
+                bail!("baseline sched_ext command `{cmd}` exited early with {status}: {detail}");
+            }
+            if read_trimmed("/sys/kernel/sched_ext/state").as_deref() == Some("enabled") {
+                guard.ops_name = read_trimmed("/sys/kernel/sched_ext/root/ops").unwrap_or_default();
+                thread::sleep(Duration::from_millis(150));
+                return Ok(guard);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        bail!("timed out waiting 4s for baseline sched_ext command `{cmd}` to attach")
+    }
+}
+
+impl Drop for BaselineScxGuard {
+    fn drop(&mut self) {
+        let pgid = self.child.id() as libc::pid_t;
+        if !self.exited && pgid > 0 {
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < deadline {
+            if !self.exited {
+                match self.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => self.exited = true,
+                    Ok(None) => {}
+                }
+            }
+            let scx_disabled =
+                read_trimmed("/sys/kernel/sched_ext/state").as_deref() != Some("enabled");
+            if self.exited && scx_disabled {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !self.exited && pgid > 0 {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+            let _ = self.child.wait();
+            self.exited = true;
+        }
+        let wait_disable = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < wait_disable {
+            if read_trimmed("/sys/kernel/sched_ext/state").as_deref() != Some("enabled") {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn format_baseline_ops_label(ops_name: &str) -> String {
+    let ops = ops_name.trim();
+    if ops.is_empty() {
+        "baseline scx".to_string()
+    } else if ops.starts_with("scx_") {
+        ops.to_string()
+    } else {
+        format!("scx_{ops}")
+    }
+}
+
+fn format_cmd_label(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if trimmed.chars().count() <= 24 {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(23).collect();
+        format!("{prefix}…")
+    }
 }
 
 pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
+    if read_trimmed("/sys/kernel/sched_ext/state").as_deref() == Some("enabled") {
+        let ops = read_trimmed("/sys/kernel/sched_ext/root/ops")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into());
+        bail!(
+            "another sched_ext scheduler (`{ops}`) is already active; stop it first or pass `--baseline-scx <cmd>` to compare against it"
+        );
+    }
+
     let mut tel = TelemetryReader::new();
     let nr_cpus = tel.nr_cpus();
     let rounds = opts.rounds.max(1);
-    let _ = tel.sample_fast();
+    let _ = tel.sample();
     thread::sleep(Duration::from_millis(250));
-    let probe_hw = tel.sample_fast();
+    let probe_hw = tel.sample();
     let power_source = if tel.has_rapl() {
         "RAPL".to_string()
     } else {
         probe_hw.primary_source.clone()
     };
+    let cpu_model = read_cpu_model();
+    let kernel_release = read_kernel_release();
+    let power_state = if probe_hw.on_battery {
+        "Battery".to_string()
+    } else {
+        "AC".to_string()
+    };
+    let baseline_sysfs = SysfsState::capture_live(nr_cpus);
+    let initial_baseline_label =
+        opts.baseline_label
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if opts.baseline_scx_cmd.is_some() {
+                    "baseline scx".to_string()
+                } else {
+                    "Stock EEVDF".to_string()
+                }
+            });
 
     if !opts.json {
         println!(
-            "wattdog bench — Stock Linux vs In-Kernel Recurrent SwiGLU NN (20->12×2->5+skip Q10, 669×3 params | profile={} | nn_only={} | guided_dvfs={})",
+            "wattdog bench — {initial_baseline_label} vs In-Kernel Recurrent SwiGLU NN (20->12×2->5+skip Q10, 669×3 params | profile={} | nn_only={} | guided_dvfs={})",
             opts.profile.label(),
             opts.nn_only,
             opts.guided_dvfs && !opts.nn_only
         );
-        println!(
-            "CPUs: {nr_cpus} | Power: {power_source} | Window: {}s/workload | Rounds: {rounds}\n",
-            opts.duration_secs
-        );
+        if let Some(cmd) = opts.custom_cmd {
+            println!(
+                "CPUs: {nr_cpus} ({cpu_model}) | Kernel: {kernel_release} | Power: {power_state} ({power_source}) | Workload: `{cmd}` | Rounds: {rounds}\n"
+            );
+        } else {
+            println!(
+                "CPUs: {nr_cpus} ({cpu_model}) | Kernel: {kernel_release} | Power: {power_state} ({power_source}) | Window: {}s/workload | Rounds: {rounds}\n",
+                opts.duration_secs
+            );
+        }
     }
 
     let (pmin, pmax, lg, smin, smax) = opts.profile.bounds(opts.lat_budget_us);
@@ -219,19 +585,49 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
     let mut slice_acc = 0.0;
     let mut cluster_acc = 0.0;
     let mut pack_acc = 0.0;
+    let mut audit_during: Option<SysfsState> = None;
+    let mut detected_ops_label: Option<String> = None;
 
     for r in 0..rounds {
-        // Alternate Stock-first vs Wattdog-first across rounds to cancel thermal drift!
+        // Alternate baseline-first vs Wattdog-first across rounds to cancel thermal drift!
         let stock_first = r % 2 == 0;
-        let run_stock = |tel: &mut TelemetryReader| -> Vec<WorkloadResult> {
+        let mut run_stock = |tel: &mut TelemetryReader| -> Result<Vec<WorkloadResult>> {
+            let guard = if let Some(cmd) = opts.baseline_scx_cmd {
+                let g = BaselineScxGuard::start(cmd)?;
+                if detected_ops_label.is_none() {
+                    detected_ops_label = Some(format_baseline_ops_label(&g.ops_name));
+                }
+                Some(g)
+            } else {
+                None
+            };
+            let round_label = opts
+                .baseline_label
+                .or(detected_ops_label.as_deref())
+                .unwrap_or("Stock EEVDF");
             if !opts.json {
-                println!(
-                    "[round {}/{}] Measuring Stock Linux (EEVDF)...",
-                    r + 1,
-                    rounds
-                );
+                println!("[round {}/{}] Measuring {round_label}...", r + 1, rounds);
             }
-            run_suite(tel, opts.duration_secs, nr_cpus, !opts.json, None)
+            let res = if let Some(cmd) = opts.custom_cmd {
+                Ok(vec![run_custom_cmd(
+                    tel,
+                    cmd,
+                    opts.prepare_cmd,
+                    !opts.json,
+                    opts.json,
+                    None,
+                )?])
+            } else {
+                Ok(run_suite(
+                    tel,
+                    opts.duration_secs,
+                    nr_cpus,
+                    !opts.json,
+                    None,
+                ))
+            };
+            drop(guard);
+            res
         };
 
         let mut run_wattdog = |tel: &mut TelemetryReader| -> Result<Vec<WorkloadResult>> {
@@ -283,6 +679,8 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 on_battery: probe_hw.on_battery,
                 batt_pct: probe_hw.battery.as_ref().map(|b| b.capacity_pct),
                 temp_c: probe_hw.hwmon.cpu_temp_c,
+                active_regime: 0,
+                auto_regime: opts.custom_cmd.is_some(),
                 acc_inferences: 0,
                 acc_dispatches: 0,
                 acc_ipc: 0,
@@ -298,15 +696,33 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
                 pack_sum: 0.0,
                 samples: 0,
             };
-            let res = run_suite(
-                tel,
-                opts.duration_secs,
-                nr_cpus,
-                !opts.json,
-                Some(&mut live_ctx),
-            );
+            let res = if let Some(cmd) = opts.custom_cmd {
+                vec![run_custom_cmd(
+                    tel,
+                    cmd,
+                    opts.prepare_cmd,
+                    !opts.json,
+                    opts.json,
+                    Some(&mut live_ctx),
+                )?]
+            } else {
+                run_suite(
+                    tel,
+                    opts.duration_secs,
+                    nr_cpus,
+                    !opts.json,
+                    Some(&mut live_ctx),
+                )
+            };
             let ks = live_ctx.sched.read_stats_delta();
             live_ctx.absorb(&ks);
+            let during_sysfs = SysfsState::capture_live(nr_cpus);
+            if audit_during.is_none()
+                || (audit_during.as_ref() == Some(&baseline_sysfs)
+                    && during_sysfs != baseline_sysfs)
+            {
+                audit_during = Some(during_sysfs);
+            }
             ksummary.nn_inferences += live_ctx.acc_inferences;
             ksummary.dispatches += live_ctx.acc_dispatches;
             ksummary.ipc_colocated += live_ctx.acc_ipc;
@@ -327,7 +743,7 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
         };
 
         if stock_first {
-            stock_rounds.push(run_stock(&mut tel));
+            stock_rounds.push(run_stock(&mut tel)?);
             if opts.cooldown_secs > 0 {
                 thread::sleep(Duration::from_secs(opts.cooldown_secs));
             }
@@ -337,13 +753,27 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
             if opts.cooldown_secs > 0 {
                 thread::sleep(Duration::from_secs(opts.cooldown_secs));
             }
-            stock_rounds.push(run_stock(&mut tel));
+            stock_rounds.push(run_stock(&mut tel)?);
         }
 
         if r + 1 < rounds && opts.cooldown_secs > 0 {
             thread::sleep(Duration::from_secs(opts.cooldown_secs));
         }
     }
+
+    let end_temp_c = read_cpu_temp_c();
+    let after_sysfs = SysfsState::capture_live(nr_cpus);
+    let sysfs_audit = audit_sysfs(
+        opts.nn_only,
+        baseline_sysfs.clone(),
+        audit_during.unwrap_or(baseline_sysfs),
+        after_sysfs,
+    );
+    let baseline_label = opts
+        .baseline_label
+        .map(ToString::to_string)
+        .or(detected_ops_label)
+        .unwrap_or_else(|| "Stock EEVDF".to_string());
 
     ksummary.avg_perf = perf_acc / rounds as f64;
     ksummary.avg_slice_ms = slice_acc / rounds as f64;
@@ -352,16 +782,38 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
 
     let stock_avg = average_rounds(&stock_rounds);
     let wattdog_avg = average_rounds(&wattdog_rounds);
+    let stock_spreads = compute_spread(&stock_rounds);
+    let wattdog_spreads = compute_spread(&wattdog_rounds);
 
     let comparisons: Vec<BenchComparison> = stock_avg
         .into_iter()
         .zip(wattdog_avg)
-        .map(|(stock, wattdog)| BenchComparison {
-            workload: stock.name.clone(),
-            stock,
-            wattdog,
-        })
+        .zip(stock_spreads.into_iter().zip(wattdog_spreads))
+        .map(
+            |((stock, wattdog), (stock_spread, wattdog_spread))| BenchComparison {
+                workload: stock.name.clone(),
+                stock,
+                wattdog,
+                stock_spread,
+                wattdog_spread,
+            },
+        )
         .collect();
+
+    let env = BenchEnv {
+        cpu_model,
+        kernel_release,
+        nr_cpus,
+        power_state,
+        power_source: power_source.clone(),
+        start_temp_c: probe_hw.hwmon.cpu_temp_c,
+        end_temp_c,
+        backlight_pct: probe_hw.backlight_pct,
+        wifi_power_save: probe_hw.wifi_power_save,
+        baseline_label,
+        nn_only: opts.nn_only,
+        guided_dvfs: opts.guided_dvfs && !opts.nn_only,
+    };
 
     let report = BenchReport {
         nr_cpus,
@@ -369,6 +821,8 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
         profile: opts.profile,
         rounds,
         duration_secs: opts.duration_secs,
+        env,
+        sysfs_audit,
         comparisons,
         kernel: ksummary,
     };
@@ -384,6 +838,16 @@ pub fn run_benchmark(opts: BenchOptions<'_>) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn sample_std_dev(vals: &[f64]) -> f64 {
+    if vals.len() < 2 {
+        return 0.0;
+    }
+    let n = vals.len() as f64;
+    let mean = vals.iter().sum::<f64>() / n;
+    let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    var.sqrt()
 }
 
 fn average_rounds(rounds: &[Vec<WorkloadResult>]) -> Vec<WorkloadResult> {
@@ -404,6 +868,16 @@ fn average_rounds(rounds: &[Vec<WorkloadResult>]) -> Vec<WorkloadResult> {
         let edp = rounds.iter().map(|r| r[i].edp).sum::<f64>() / n;
         let c3_pct = rounds.iter().map(|r| r[i].c3_pct).sum::<f64>() / n;
         let p99_lat_us = rounds.iter().map(|r| r[i].p99_lat_us).sum::<f64>() / n;
+        let peak_temp_c = rounds
+            .iter()
+            .filter_map(|r| r[i].peak_temp_c)
+            .reduce(f64::max);
+        let wh_vals: Vec<f64> = rounds.iter().filter_map(|r| r[i].batt_wh_delta).collect();
+        let batt_wh_delta = if wh_vals.is_empty() {
+            None
+        } else {
+            Some(wh_vals.iter().sum::<f64>() / wh_vals.len() as f64)
+        };
         out.push(WorkloadResult {
             name,
             wall_secs,
@@ -413,7 +887,34 @@ fn average_rounds(rounds: &[Vec<WorkloadResult>]) -> Vec<WorkloadResult> {
             edp,
             c3_pct,
             p99_lat_us,
+            peak_temp_c,
+            batt_wh_delta,
         });
+    }
+    out
+}
+
+fn compute_spread(rounds: &[Vec<WorkloadResult>]) -> Vec<Option<WorkloadSpread>> {
+    let count = rounds.first().map(|v| v.len()).unwrap_or(0);
+    if rounds.len() < 2 {
+        return vec![None; count];
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let watts: Vec<f64> = rounds.iter().map(|r| r[i].avg_watts).collect();
+        let joules: Vec<f64> = rounds.iter().map(|r| r[i].joules).collect();
+        let walls: Vec<f64> = rounds.iter().map(|r| r[i].wall_secs).collect();
+        let p99s: Vec<f64> = rounds.iter().map(|r| r[i].p99_lat_us).collect();
+        let watts_min = watts.iter().copied().reduce(f64::min).unwrap_or(0.0);
+        let watts_max = watts.iter().copied().reduce(f64::max).unwrap_or(0.0);
+        out.push(Some(WorkloadSpread {
+            watts_std: sample_std_dev(&watts),
+            watts_min,
+            watts_max,
+            joules_std: sample_std_dev(&joules),
+            wall_secs_std: sample_std_dev(&walls),
+            p99_lat_us_std: sample_std_dev(&p99s),
+        }));
     }
     out
 }
@@ -426,6 +927,8 @@ struct LiveBenchCtx<'a, 'obj> {
     on_battery: bool,
     batt_pct: Option<u32>,
     temp_c: Option<f64>,
+    active_regime: usize,
+    auto_regime: bool,
     acc_inferences: u64,
     acc_dispatches: u64,
     acc_ipc: u64,
@@ -444,8 +947,10 @@ struct LiveBenchCtx<'a, 'obj> {
 
 impl<'a, 'obj> LiveBenchCtx<'a, 'obj> {
     fn activate_regime(&mut self, regime_idx: usize) {
-        let w = &self.regime_bank[regime_idx.min(2)];
-        let _ = self.sched.hot_swap_weights(w, regime_idx as u32);
+        let idx = regime_idx.min(2);
+        let w = &self.regime_bank[idx];
+        let _ = self.sched.hot_swap_weights(w, idx as u32);
+        self.active_regime = idx;
     }
 
     fn absorb(&mut self, ks: &crate::scheduler::KernelStatsDelta) {
@@ -470,11 +975,21 @@ impl<'a, 'obj> LiveBenchCtx<'a, 'obj> {
     fn poll_closed_loop(&mut self) {
         let ks = self.sched.read_stats_delta();
         self.absorb(&ks);
+        self.temp_c = read_cpu_temp_c().or(self.temp_c);
         let active_pct = if ks.per_cpu.is_empty() {
             10.0
         } else {
             ks.per_cpu.iter().map(|c| c.util_pct).sum::<f64>() / ks.per_cpu.len() as f64
         };
+        if self.auto_regime {
+            let idx = WorkloadRegime::classify(active_pct).index();
+            if idx != self.active_regime {
+                self.activate_regime(idx);
+            }
+        }
+        if !self.dvfs.status.active {
+            return;
+        }
         let eff_perf = if ks.nn_inferences > 0 {
             ks.avg_perf
         } else {
@@ -492,6 +1007,72 @@ impl<'a, 'obj> LiveBenchCtx<'a, 'obj> {
             ks.lat_guard_trips,
         );
     }
+}
+
+struct MeasureOpts {
+    verbose: bool,
+    track_temp: bool,
+}
+
+fn update_peak_temp(peak_mc: &AtomicU32, temp_c: Option<f64>) {
+    if let Some(t) = temp_c
+        && t > 0.0
+    {
+        let mc = (t * 1000.0).round() as u32;
+        peak_mc.fetch_max(mc, Ordering::Relaxed);
+    }
+}
+
+fn run_custom_cmd(
+    tel: &mut TelemetryReader,
+    cmd: &str,
+    prepare_cmd: Option<&str>,
+    verbose: bool,
+    suppress_stdout: bool,
+    live: Option<&mut LiveBenchCtx<'_, '_>>,
+) -> Result<WorkloadResult> {
+    if let Some(prep) = prepare_cmd {
+        if verbose {
+            println!("  [prepare] {prep}");
+        }
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(prep)
+            .stdin(Stdio::null())
+            .stdout(if suppress_stdout {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
+            .status()
+            .with_context(|| format!("failed to run --prepare-cmd: {prep}"))?;
+        if !status.success() {
+            bail!("--prepare-cmd `{prep}` failed with status {status}");
+        }
+    }
+
+    let label = format_cmd_label(cmd);
+    let opts = MeasureOpts {
+        verbose,
+        track_temp: true,
+    };
+    measure_workload_fallible(tel, &label, opts, live, || {
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .stdin(Stdio::null())
+            .stdout(if suppress_stdout {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
+            .status()
+            .with_context(|| format!("failed to run --cmd: {cmd}"))?;
+        if !status.success() {
+            bail!("--cmd `{cmd}` failed with status {status}");
+        }
+        Ok(0.0)
+    })
 }
 
 fn run_suite(
@@ -592,50 +1173,111 @@ fn run_suite(
 
 fn measure_workload<F: FnOnce() -> f64 + Send>(
     tel: &mut TelemetryReader,
-    name: &'static str,
+    name: &str,
     verbose: bool,
     live: Option<&mut LiveBenchCtx<'_, '_>>,
     f: F,
 ) -> WorkloadResult {
-    let _ = tel.sample_fast();
-    let (p99_us, wall_secs) = if let Some(ctx) = live.filter(|c| c.dvfs.status.active) {
-        let done = AtomicBool::new(false);
-        thread::scope(|s| {
-            let handle = s.spawn(|| {
-                let wt0 = Instant::now();
-                let v = f();
-                let w = wt0.elapsed().as_secs_f64().max(0.05);
-                done.store(true, Ordering::Release);
-                (v, w)
-            });
-            while !done.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(50));
-                if !done.load(Ordering::Acquire) {
-                    ctx.poll_closed_loop();
-                }
-            }
-            handle.join().unwrap_or((0.0, 0.05))
-        })
-    } else {
-        let wt0 = Instant::now();
-        let v = f();
-        (v, wt0.elapsed().as_secs_f64().max(0.05))
+    let opts = MeasureOpts {
+        verbose,
+        track_temp: false,
     };
+    measure_workload_fallible(tel, name, opts, live, || Ok(f()))
+        .expect("infallible workload closure failed")
+}
+
+fn measure_workload_fallible<F: FnOnce() -> Result<f64> + Send>(
+    tel: &mut TelemetryReader,
+    name: &str,
+    opts: MeasureOpts,
+    live: Option<&mut LiveBenchCtx<'_, '_>>,
+    f: F,
+) -> Result<WorkloadResult> {
+    let start_hw = tel.sample_fast();
+    let start_wh = start_hw.battery.as_ref().and_then(|b| b.energy_now_wh);
+    let peak_mc = AtomicU32::new(0);
+    update_peak_temp(&peak_mc, start_hw.hwmon.cpu_temp_c);
+
+    let (p99_us, wall_secs) =
+        if let Some(ctx) = live.filter(|c| c.dvfs.status.active || c.auto_regime) {
+            let done = AtomicBool::new(false);
+            let res: Result<(f64, f64)> = thread::scope(|s| {
+                let handle = s.spawn(|| {
+                    let wt0 = Instant::now();
+                    let v = f();
+                    let w = wt0.elapsed().as_secs_f64().max(0.05);
+                    done.store(true, Ordering::Release);
+                    v.map(|lat| (lat, w))
+                });
+                while !done.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(50));
+                    if !done.load(Ordering::Acquire) {
+                        ctx.poll_closed_loop();
+                        update_peak_temp(&peak_mc, ctx.temp_c);
+                    }
+                }
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("workload thread panicked"))?
+            });
+            res?
+        } else if opts.track_temp {
+            let done = AtomicBool::new(false);
+            let res: Result<(f64, f64)> = thread::scope(|s| {
+                let handle = s.spawn(|| {
+                    let wt0 = Instant::now();
+                    let v = f();
+                    let w = wt0.elapsed().as_secs_f64().max(0.05);
+                    done.store(true, Ordering::Release);
+                    v.map(|lat| (lat, w))
+                });
+                while !done.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(250));
+                    if !done.load(Ordering::Acquire) {
+                        update_peak_temp(&peak_mc, read_cpu_temp_c());
+                    }
+                }
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("workload thread panicked"))?
+            });
+            res?
+        } else {
+            let wt0 = Instant::now();
+            let v = f()?;
+            (v, wt0.elapsed().as_secs_f64().max(0.05))
+        };
+
+    // Never call tel.sample_fast() during the polling loop; take a single end sample here.
     let hw = tel.sample_fast();
+    update_peak_temp(&peak_mc, hw.hwmon.cpu_temp_c);
+    let peak_temp_c = match peak_mc.load(Ordering::Relaxed) {
+        0 => None,
+        mc => Some(mc as f64 / 1000.0),
+    };
+    let end_wh = hw.battery.as_ref().and_then(|b| b.energy_now_wh);
+    let batt_wh_delta = match (start_wh, end_wh) {
+        (Some(s), Some(e)) if s >= e => Some(s - e),
+        _ => None,
+    };
+
     let avg_watts = hw.primary_watts.unwrap_or(0.0);
     let sys_watts = hw.system_watts;
     let joules = avg_watts * wall_secs;
     let edp = joules * wall_secs;
-    if verbose {
+    if opts.verbose {
         let sys_s = sys_watts
             .map(|sw| format!(" sys={sw:5.2}W"))
             .unwrap_or_default();
+        let temp_s = peak_temp_c
+            .map(|t| format!("  peak={t:4.1}C"))
+            .unwrap_or_default();
         println!(
-            "  - {:18} wall={:5.2}s  avg={:5.2}W{sys_s}  energy={:6.2}J  EDP={:6.1}  deep-C={:5.1}%  p99={:6.0}us",
+            "  - {:18} wall={:5.2}s  avg={:5.2}W{sys_s}  energy={:6.2}J  EDP={:6.1}  deep-C={:5.1}%  p99={:6.0}us{temp_s}",
             name, wall_secs, avg_watts, joules, edp, hw.deepest_cstate_pct, p99_us
         );
     }
-    WorkloadResult {
+    Ok(WorkloadResult {
         name: name.to_string(),
         wall_secs,
         avg_watts,
@@ -644,7 +1286,9 @@ fn measure_workload<F: FnOnce() -> f64 + Send>(
         edp,
         c3_pct: hw.deepest_cstate_pct,
         p99_lat_us: p99_us,
-    }
+        peak_temp_c,
+        batt_wh_delta,
+    })
 }
 
 /// Spawns `threads` interactive workers that sleep 4ms and wake up for a ~180us burst,
@@ -758,7 +1402,85 @@ fn pct_delta(base: f64, cur: f64) -> String {
     format!("{d:+.1}%")
 }
 
+fn format_sysfs_audit_line(audit: &SysfsAudit) -> String {
+    if audit.nn_only && audit.unchanged_during_run && audit.restored_cleanly {
+        return "Sysfs audit (`--nn-only`): 0 changes across governor, EPP, boost, scaling_min/max_freq, cpuidle, platform_profile, ABM (verified before & during run)".to_string();
+    }
+    if audit.diffs.is_empty() {
+        return "Sysfs audit: 0 sysfs changes detected; restored cleanly: yes".to_string();
+    }
+    let changed: Vec<String> = audit
+        .diffs
+        .iter()
+        .map(|d| format!("{}: {} → {}", d.knob, d.before, d.during))
+        .collect();
+    let restored = if audit.restored_cleanly { "yes" } else { "no" };
+    format!(
+        "Sysfs audit: {} (restored cleanly on exit: {restored})",
+        changed.join(", ")
+    )
+}
+
+fn format_env_summary(report: &BenchReport) -> String {
+    let e = &report.env;
+    let mut parts = vec![
+        format!("{} ({} CPUs)", e.cpu_model, e.nr_cpus),
+        format!("Linux {}", e.kernel_release),
+        format!("{} ({})", e.power_state, e.power_source),
+        format!("profile={}", report.profile.label()),
+        format!("{} round(s) interleaved", report.rounds),
+    ];
+    match (e.start_temp_c, e.end_temp_c) {
+        (Some(s), Some(t)) => parts.push(format!("temp {s:.0}→{t:.0}°C")),
+        (Some(s), None) => parts.push(format!("start temp {s:.0}°C")),
+        (None, Some(t)) => parts.push(format!("end temp {t:.0}°C")),
+        (None, None) => {}
+    }
+    if let Some(bl) = e.backlight_pct {
+        parts.push(format!("backlight {bl:.0}%"));
+    }
+    if let Some(wifi) = e.wifi_power_save {
+        parts.push(format!("Wi-Fi PS {}", if wifi { "on" } else { "off" }));
+    }
+    parts.join(" · ")
+}
+
+fn format_thermal_battery_line(comparisons: &[BenchComparison]) -> Option<String> {
+    let mut items = Vec::new();
+    for r in comparisons {
+        let mut details = Vec::new();
+        if let (Some(st), Some(wt)) = (r.stock.peak_temp_c, r.wattdog.peak_temp_c) {
+            details.push(format!("peak {st:.1}→{wt:.1} °C"));
+        } else if let Some(wt) = r.wattdog.peak_temp_c {
+            details.push(format!("peak {wt:.1} °C"));
+        }
+        if let (Some(sw), Some(ww)) = (r.stock.batt_wh_delta, r.wattdog.batt_wh_delta) {
+            details.push(format!("{sw:.3}→{ww:.3} Wh"));
+        } else if let Some(ww) = r.wattdog.batt_wh_delta {
+            details.push(format!("{ww:.3} Wh"));
+        }
+        if !details.is_empty() {
+            items.push(format!("`{}` {}", r.workload, details.join(", ")));
+        }
+    }
+    if items.is_empty() {
+        None
+    } else {
+        Some(items.join(" · "))
+    }
+}
+
 fn print_table(report: &BenchReport) {
+    println!("System: {}", format_env_summary(report));
+    println!(
+        "Baseline: {}  vs  Wattdog ({})\n",
+        report.env.baseline_label,
+        if report.env.nn_only {
+            "pure NN --nn-only"
+        } else {
+            "closed-loop"
+        }
+    );
     println!(
         "{:<18} | {:>13} | {:>13} | {:>13} | {:>11} | {:>11} | {:>11}",
         "Workload", "Avg Watts", "Total Joules", "Wall Time", "EDP Δ", "Deep C %", "p99 Lat"
@@ -790,10 +1512,32 @@ fn print_table(report: &BenchReport) {
             format!("{:+.1}pp", r.wattdog.c3_pct - r.stock.c3_pct),
             pct_delta(r.stock.p99_lat_us, r.wattdog.p99_lat_us),
         );
+        if report.rounds >= 2
+            && let (Some(ss), Some(ws)) = (&r.stock_spread, &r.wattdog_spread)
+        {
+            println!(
+                "{:<18} | ±{:.2}/±{:.2}W  | ±{:.1}/±{:.1}J  | ±{:.2}/±{:.2}s  | {:>11} | {:>11} | ±{:.0}/±{:.0}us",
+                "  spread (σ)",
+                ss.watts_std,
+                ws.watts_std,
+                ss.joules_std,
+                ws.joules_std,
+                ss.wall_secs_std,
+                ws.wall_secs_std,
+                "",
+                "",
+                ss.p99_lat_us_std,
+                ws.p99_lat_us_std,
+            );
+        }
     }
+    if let Some(tb) = format_thermal_battery_line(&report.comparisons) {
+        println!("\nThermals / Battery: {tb}");
+    }
+    println!("\n{}", format_sysfs_audit_line(&report.sysfs_audit));
     let k = &report.kernel;
     println!(
-        "\nKernel NN Summary: inferences={}  cache_hits={}  tick_skips={}  dispatches={}  avg_perf={:.0}/1024  avg_slice={:.2}ms  avg_cluster={:.1}CPUs  pack={:.1}%  ipc_coloc={}  parked={}  quar={}  guard={}",
+        "Kernel NN Summary: inferences={}  cache_hits={}  tick_skips={}  dispatches={}  avg_perf={:.0}/1024  avg_slice={:.2}ms  avg_cluster={:.1}CPUs  pack={:.1}%  ipc_coloc={}  parked={}  quar={}  guard={}",
         k.nn_inferences,
         k.cache_hits,
         k.tick_skips,
@@ -1052,17 +1796,38 @@ pub fn run_silicon_trainer(
     Ok(())
 }
 
-fn print_markdown(report: &BenchReport) {
-    println!(
-        "| Workload | Stock W | Wattdog W | Energy Δ | Wall Time Δ | EDP Δ | Deep-C Δ | p99 Latency |"
+fn format_watts_cell(avg_watts: f64, rounds: usize, spread: Option<&WorkloadSpread>) -> String {
+    if rounds >= 2
+        && let Some(s) = spread
+    {
+        format!("{avg_watts:.2} ± {:.2} W", s.watts_std)
+    } else {
+        format!("{avg_watts:.2} W")
+    }
+}
+
+pub fn format_markdown(report: &BenchReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "> **System:** {}\n", format_env_summary(report));
+    let _ = writeln!(
+        out,
+        "| Workload | {} W | Wattdog W | Energy Δ | Wall Time Δ | EDP Δ | Deep-C Δ | p99 Latency |",
+        report.env.baseline_label
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+    let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|---:|---:|");
     for r in &report.comparisons {
-        println!(
-            "| `{}` | {:.2} W | {:.2} W | {} | {} | {} | {:+.1} pp | {:.0} → {:.0} µs |",
-            r.workload,
-            r.stock.avg_watts,
+        let base_w = format_watts_cell(r.stock.avg_watts, report.rounds, r.stock_spread.as_ref());
+        let wd_w = format_watts_cell(
             r.wattdog.avg_watts,
+            report.rounds,
+            r.wattdog_spread.as_ref(),
+        );
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} | {} | {} | {:+.1} pp | {:.0} → {:.0} µs |",
+            r.workload,
+            base_w,
+            wd_w,
             pct_delta(r.stock.joules, r.wattdog.joules),
             pct_delta(r.stock.wall_secs, r.wattdog.wall_secs),
             pct_delta(r.stock.edp, r.wattdog.edp),
@@ -1071,9 +1836,23 @@ fn print_markdown(report: &BenchReport) {
             r.wattdog.p99_lat_us,
         );
     }
+    let _ = writeln!(out);
+    if let Some(tb) = format_thermal_battery_line(&report.comparisons) {
+        let _ = writeln!(out, "> **Thermals / Battery:** {tb}");
+    }
+    let audit_line = format_sysfs_audit_line(&report.sysfs_audit);
+    let audit_md = if let Some(rest) = audit_line.strip_prefix("Sysfs audit (`--nn-only`): ") {
+        format!("**Sysfs audit (`--nn-only`):** {rest}")
+    } else if let Some(rest) = audit_line.strip_prefix("Sysfs audit: ") {
+        format!("**Sysfs audit:** {rest}")
+    } else {
+        audit_line
+    };
+    let _ = writeln!(out, "> {audit_md}");
     let k = &report.kernel;
-    println!(
-        "\n> Kernel NN: `inferences={}` · `cache_hits={}` · `tick_skips={}` · `ipc_coloc={}` · `parked={}` · `quar={}` · `guard={}` · `avg_cluster={:.1} CPUs`",
+    let _ = write!(
+        out,
+        "> Kernel NN: `inferences={}` · `cache_hits={}` · `tick_skips={}` · `ipc_coloc={}` · `parked={}` · `quar={}` · `guard={}` · `avg_cluster={:.1} CPUs`",
         k.nn_inferences,
         k.cache_hits,
         k.tick_skips,
@@ -1083,4 +1862,176 @@ fn print_markdown(report: &BenchReport) {
         k.guard_trips,
         k.avg_cluster_cap,
     );
+    out
+}
+
+fn print_markdown(report: &BenchReport) {
+    println!("{}", format_markdown(report));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_result(
+        name: &str,
+        wall_secs: f64,
+        avg_watts: f64,
+        p99_lat_us: f64,
+        peak_temp_c: Option<f64>,
+    ) -> WorkloadResult {
+        let joules = avg_watts * wall_secs;
+        WorkloadResult {
+            name: name.to_string(),
+            wall_secs,
+            avg_watts,
+            sys_watts: None,
+            joules,
+            edp: joules * wall_secs,
+            c3_pct: 50.0,
+            p99_lat_us,
+            peak_temp_c,
+            batt_wh_delta: None,
+        }
+    }
+
+    fn mk_sysfs() -> SysfsState {
+        SysfsState {
+            scaling_driver: "amd-pstate-epp".into(),
+            governor: "powersave".into(),
+            epp: "balance_performance".into(),
+            boost_enabled: Some(true),
+            scaling_min_khz: Some(400_000),
+            scaling_max_khz_range: Some((4_500_000, 4_500_000)),
+            cpuidle_governor: "teo".into(),
+            platform_profile: Some("balanced".into()),
+            abm_level: Some(0),
+        }
+    }
+
+    #[test]
+    fn average_rounds_and_spread_stats() {
+        let one = vec![vec![mk_result("idle", 4.0, 5.0, 100.0, Some(52.0))]];
+        assert!(compute_spread(&one)[0].is_none());
+
+        let two = vec![
+            vec![mk_result("idle", 4.0, 4.0, 100.0, Some(51.0))],
+            vec![mk_result("idle", 4.0, 6.0, 140.0, Some(55.5))],
+        ];
+        let avg2 = average_rounds(&two);
+        let spreads2 = compute_spread(&two);
+        let spread2 = spreads2[0].as_ref().unwrap();
+        assert!((avg2[0].avg_watts - 5.0).abs() < 1e-9);
+        assert!((avg2[0].peak_temp_c.unwrap() - 55.5).abs() < 1e-9);
+        assert!((spread2.watts_std - 2.0_f64.sqrt()).abs() < 1e-9);
+        assert!((spread2.watts_min - 4.0).abs() < 1e-9);
+        assert!((spread2.watts_max - 6.0).abs() < 1e-9);
+
+        let three = vec![
+            vec![mk_result("compute", 1.0, 10.0, 50.0, Some(60.0))],
+            vec![mk_result("compute", 2.0, 12.0, 70.0, Some(67.0))],
+            vec![mk_result("compute", 3.0, 14.0, 90.0, Some(64.0))],
+        ];
+        let avg3 = average_rounds(&three);
+        let spreads3 = compute_spread(&three);
+        let spread3 = spreads3[0].as_ref().unwrap();
+        assert!((avg3[0].avg_watts - 12.0).abs() < 1e-9);
+        assert!((avg3[0].wall_secs - 2.0).abs() < 1e-9);
+        assert!((avg3[0].peak_temp_c.unwrap() - 67.0).abs() < 1e-9);
+        assert!((spread3.watts_std - 2.0).abs() < 1e-9);
+        assert!((spread3.wall_secs_std - 1.0).abs() < 1e-9);
+        assert!((spread3.p99_lat_us_std - 20.0).abs() < 1e-9);
+        assert!((spread3.watts_min - 10.0).abs() < 1e-9);
+        assert!((spread3.watts_max - 14.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sysfs_audit_nn_only_and_closed_loop() {
+        let base = mk_sysfs();
+        let clean = audit_sysfs(true, base.clone(), base.clone(), base.clone());
+        assert!(clean.unchanged_during_run);
+        assert!(clean.restored_cleanly);
+        assert!(clean.diffs.is_empty());
+
+        let mut during = base.clone();
+        during.epp = "power".into();
+        during.scaling_max_khz_range = Some((3_600_000, 4_500_000));
+        let restored = audit_sysfs(false, base.clone(), during.clone(), base.clone());
+        assert!(!restored.unchanged_during_run);
+        assert!(restored.restored_cleanly);
+        assert_eq!(restored.diffs.len(), 2);
+        assert_eq!(restored.diffs[0].knob, "epp");
+        assert_eq!(restored.diffs[1].knob, "scaling_max_freq");
+        assert_eq!(restored.diffs[1].during, "3600–4500 MHz");
+
+        let un_restored = audit_sysfs(false, base, during.clone(), during);
+        assert!(!un_restored.unchanged_during_run);
+        assert!(!un_restored.restored_cleanly);
+        assert_eq!(un_restored.diffs.len(), 2);
+    }
+
+    #[test]
+    fn markdown_report_renders_variance_baseline_and_sysfs_audit() {
+        let base_sysfs = mk_sysfs();
+        let report = BenchReport {
+            nr_cpus: 16,
+            power_source: "RAPL".into(),
+            profile: PowerProfile::Endurance,
+            rounds: 2,
+            duration_secs: 4,
+            env: BenchEnv {
+                cpu_model: "AMD Ryzen 7 PRO 5850U".into(),
+                kernel_release: "7.2.0".into(),
+                nr_cpus: 16,
+                power_state: "Battery".into(),
+                power_source: "RAPL".into(),
+                start_temp_c: Some(44.0),
+                end_temp_c: Some(48.0),
+                backlight_pct: Some(50.0),
+                wifi_power_save: Some(true),
+                baseline_label: "scx_lavd".into(),
+                nn_only: true,
+                guided_dvfs: false,
+            },
+            sysfs_audit: audit_sysfs(true, base_sysfs.clone(), base_sysfs.clone(), base_sysfs),
+            comparisons: vec![BenchComparison {
+                workload: "ipc-pingpong".into(),
+                stock: mk_result("ipc-pingpong", 4.0, 3.50, 160.0, Some(49.0)),
+                wattdog: mk_result("ipc-pingpong", 4.0, 3.10, 96.0, Some(46.0)),
+                stock_spread: Some(WorkloadSpread {
+                    watts_std: 0.12,
+                    watts_min: 3.41,
+                    watts_max: 3.59,
+                    joules_std: 0.48,
+                    wall_secs_std: 0.01,
+                    p99_lat_us_std: 5.0,
+                }),
+                wattdog_spread: Some(WorkloadSpread {
+                    watts_std: 0.08,
+                    watts_min: 3.04,
+                    watts_max: 3.16,
+                    joules_std: 0.32,
+                    wall_secs_std: 0.01,
+                    p99_lat_us_std: 3.0,
+                }),
+            }],
+            kernel: KernelBenchSummary::default(),
+        };
+
+        let md = format_markdown(&report);
+        assert!(md.contains("scx_lavd W"), "missing baseline label: {md}");
+        assert!(md.contains("±"), "missing variance spread: {md}");
+        assert!(
+            md.contains("Sysfs audit (`--nn-only`):"),
+            "missing nn-only audit header: {md}"
+        );
+        assert!(
+            md.contains("0 changes"),
+            "missing zero-change audit claim: {md}"
+        );
+        assert!(
+            md.contains("AMD Ryzen 7 PRO 5850U (16 CPUs) · Linux 7.2.0"),
+            "missing system metadata line: {md}"
+        );
+    }
 }

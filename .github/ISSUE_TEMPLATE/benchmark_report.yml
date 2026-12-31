@@ -6,10 +6,10 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for sharing hardware benchmarks! Please run **2 interleaved rounds** for clean measurements:
+        Thank you for sharing hardware benchmarks! Please run **3 interleaved rounds** so `--markdown` includes `±` variance, system metadata, and the automated sysfs audit:
         ```bash
-        sudo ./target/release/wattdog bench --profile endurance --nn-only --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown
-        sudo ./target/release/wattdog bench --profile endurance --duration 4 --warmup 0 --rounds 2 --cooldown 2 --markdown
+        sudo ./target/release/wattdog bench --profile endurance --nn-only --duration 4 --warmup 0 --rounds 3 --cooldown 2 --markdown
+        sudo ./target/release/wattdog bench --profile endurance --duration 4 --warmup 0 --rounds 3 --cooldown 2 --markdown
         ```
 
   - type: input
@@ -62,7 +62,7 @@ body:
     id: nn-only
     attributes:
       label: Pure NN results (`--nn-only --markdown`)
-      description: Paste the Markdown table output from `wattdog bench --nn-only --markdown`.
+      description: Paste the Markdown table output from `wattdog bench --nn-only --rounds 3 --markdown` (includes auto sysfs audit).
       render: markdown
     validations:
       required: false
@@ -71,16 +71,34 @@ body:
     id: closed-loop
     attributes:
       label: Closed-loop results (`--markdown`)
-      description: Paste the Markdown table output from `wattdog bench --markdown`.
+      description: Paste the Markdown table output from `wattdog bench --rounds 3 --markdown`.
       render: markdown
     validations:
       required: true
 
   - type: textarea
+    id: real-world
+    attributes:
+      label: Real-world workload (`--cmd --markdown`)
+      description: Optional. e.g. `sudo ./target/release/wattdog bench --profile endurance --cmd "cargo build --release" --prepare-cmd "cargo clean" --rounds 3 --cooldown 5 --markdown`.
+      render: markdown
+    validations:
+      required: false
+
+  - type: textarea
+    id: head-to-head
+    attributes:
+      label: Head-to-head comparison (`--baseline-scx` / TLP / PPD)
+      description: Optional. e.g. `--baseline-scx "scx_lavd --autopower"` or `--baseline-label "EEVDF + TLP"`.
+      render: markdown
+    validations:
+      required: false
+
+  - type: textarea
     id: notes
     attributes:
       label: Additional notes
-      description: Ambient workload, TDP limits, calibrated V²f knee %, kernel fast-path counters, etc.
+      description: Ambient workload, TDP limits, calibrated V²f knee %, screen brightness, Wi-Fi state, kernel fast-path counters, etc.
       render: text
     validations:
       required: false

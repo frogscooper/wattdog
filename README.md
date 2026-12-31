@@ -217,7 +217,7 @@ sudo ./target/release/wattdog bench --profile endurance --duration 4 --warmup 0 
 
 - **Wakeup path** (`select_cpu`): checks a **30 ns Memoized Neural Decision Cache** (reusing all 5 cached NN outputs when a steady task wakes within 2 ms under unchanged queue depth, activity, and calm latency — ~35–40% of all wakeups); on cache miss, builds all 20 Q10 features (including `cpu_bound` and closed-loop outcome-feedback recurrent memory `task_recur`) directly into a lock-free per-CPU scratchpad (`nn_scratch_map`), runs the unrolled `dot20_q10` `BTF_FUNC_GLOBAL` SwiGLU-Q10 network (`~0.45 µs`, 12 branchless gated pairs, 408 B / 512 B combined stack), updates the task's recurrent hidden state (also boosted automatically by `wattdog_running` whenever a foreground task waits `>200 µs`), and applies `cpuperf`, Golden-Core Zero-IPI same-CPU sync IPC handoff, instant parallel-group P-core & L3/CCD-local spread (`tgid_par`), hybrid efficiency-ordered 2-golden-core warm UI packing inside `cluster_width`, and dynamic timeslices (`1.2 .. 24 ms`). Userspace `AppPolicySync` and `wattdog demote` also apply reversible 25 ms per-thread `/proc/<pid>/task/*/timerslack_ns` timer coalescing to quarantined background apps so Electron/chat/telemetry pollers batch into aligned wakeups.
 - **Enqueue & dispatch path** (`enqueue`, `dispatch`): Airtight Per-LLC Dual-Tier DSQs (`PACK_DSQ` strictly captures packed/quarantined background pollers restricted to `topo->pack_rank < live_cluster_cap` so sleeping P-cores and upper C3 cores never steal them; sustained multi-ms compute and urgent UI go straight to each CPU's local-LLC `SPREAD_DSQ` with cross-LLC work stealing on multi-CCD/multi-socket systems), plus Zero-Migration Local Compute Continuation (`SCX_DSQ_LOCAL`) when slice-exhausted compute threads have a clean idle-sibling core.
-- **Tick path** (`tick`): re-evaluates the Residual MLP on sustained compute phases with **Adaptive Tick-Stride Bypass** (skips 3 of 4 redundant ticks once locked into steady compute with an empty queue, clean sibling, and calm latency), anti-SMT physical-core rebalancing, and hard latency guardrail enforcement.
+- **Tick path** (`tick`): re-evaluates the Recurrent SwiGLU-Q10 network on sustained compute phases with **Adaptive Tick-Stride Bypass** (skips 3 of 4 redundant ticks once locked into steady compute with an empty queue, clean sibling, and calm latency), anti-SMT physical-core rebalancing, and hard latency guardrail enforcement.
 - **Running/stopping path** (`running`, `stopping`): tracks per-process concurrent thread count (`tgid_active_map`), L1/L2 `last_cpu` hotness, wakeup-interval variance (`ewma_sleep_var_ns`), idle-entry `cpuperf` drop before C-state entry, exact 16-bucket log2 latency histograms, NN X-ray snapshots, and atomic per-PID telemetry.
 
 ---
@@ -390,7 +390,7 @@ Global flags (usable with any subcommand):
 
 ## Benchmarking
 
-`wattdog bench` runs 5 workloads across interleaved Stock ↔ Wattdog rounds (`--rounds N` alternates order to cancel thermal drift) and reports Watts, Total Joules, Wall Time, **Energy-Delay Product (EDP = Joules × Wall Time)**, Deep-C %, p99 latency, and kernel NN counters:
+`wattdog bench` runs 5 workloads across interleaved Baseline ↔ Wattdog rounds (`--rounds N` alternates order to cancel thermal drift) and reports Watts (with sample standard deviation `±` when `--rounds >= 2`), Total Joules, Wall Time, **Energy-Delay Product (EDP = Joules × Wall Time)**, Deep-C %, p99 latency, peak temperature / battery Wh delta, full system metadata, an automated **9-knob sysfs audit**, and kernel NN counters:
 
 | Workload | What it stresses |
 |---|---|
@@ -400,9 +400,35 @@ Global flags (usable with any subcommand):
 | `compute-fixed` | Fixed parallel compute → real wall time, Joules, and EDP |
 | `mixed-bg+ui` | Background batch load + foreground interactive latency probe |
 
-Supports `--nn-only` (disables `DynamicDvfsController` for a 100% pure in-kernel scheduler A/B test with zero sysfs writes), `--markdown`, `--json`, `--rounds`, `--cooldown`, and `--save-weights`.
+Supports `--nn-only` (disables `DynamicDvfsController` for a pure in-kernel scheduler A/B test with automated sysfs immutability verification), `--cmd` / `--prepare-cmd` (real-world workloads), `--baseline-scx` / `--baseline-label` (head-to-head scheduler comparisons), `--markdown`, `--json`, `--rounds`, `--cooldown`, and `--save-weights`.
 
-Want to share results from your CPU/laptop? Run `wattdog bench --markdown` and submit it via the [Benchmark Report issue template](.github/ISSUE_TEMPLATE/benchmark_report.yml).
+```bash
+# Real-world workload A/B (measures wall time, Joules, EDP, peak °C, and battery Wh delta)
+sudo wattdog bench --profile endurance --cmd "cargo build --release" --prepare-cmd "cargo clean" --rounds 3 --cooldown 5 --markdown
+
+# Head-to-head against another sched_ext scheduler (pure scheduler A/B)
+sudo wattdog bench --profile endurance --nn-only --baseline-scx "scx_lavd --autopower" --rounds 3 --cooldown 2 --markdown
+
+# Head-to-head with TLP or power-profiles-daemon active
+sudo wattdog bench --profile endurance --baseline-label "EEVDF + TLP" --rounds 3 --cooldown 2 --markdown
+```
+
+### Methodology & verification
+
+- **Interleaved alternation:** Even rounds run `Baseline → Wattdog`, odd rounds run `Wattdog → Baseline` with `--cooldown` pauses between runs to cancel thermal soak and battery-voltage drift.
+- **Variance reporting:** Runs with `--rounds >= 2` report sample standard deviation (`± σ`) alongside the mean, plus min/max tracking in `--json`.
+- **Automated 9-knob sysfs audit:** Before, during (across every Wattdog round, checking per-core `scaling_min_freq` and `scaling_max_freq` ranges so asymmetric golden-core caps are never hidden), and after the benchmark, `wattdog bench` snapshots `scaling_driver`, `governor`, `epp`, `boost`, `scaling_min_freq`, `scaling_max_freq`, `cpuidle_governor`, `platform_profile`, and `abm_level`. Every `--markdown` / `--json` report verifies whether `--nn-only` truly made **0 sysfs changes** and whether closed-loop runs restored cleanly on exit.
+- **Environment logging:** Each report automatically records CPU model, logical CPU count, Linux kernel version, AC/Battery state, power measurement source (`RAPL` / `BAT0` / `hwmon`), start/end CPU temperature, display backlight %, and Wi-Fi power-save state.
+
+### Reading the trade-offs (honest caveats)
+
+- **`Balanced` · `compute-fixed` (`+15.6%` energy / `-2.3%` wall time):** `balanced` intentionally leaves turbo boost unlocked to favor throughput; switch to `endurance` when you want minimum-EDP `V²f` silicon-knee capping.
+- **`Endurance AC` · `compute-fixed` (`-27.6%` Joules / `+23.8%` wall time / `-10.8%` EDP):** caps sustained multi-core compute at the measured `V²f` efficiency knee (`82%`, 3.6 GHz) — trading wall time for `-40.5%` Watts and better Energy-Delay Product.
+- **Pure NN (`--nn-only`) · `mixed-bg+ui` AC (`+2.7%` energy) & `interactive-burst` Battery (`+9.2%` energy):** with zero DVFS/governor changes, keeping golden anchor cores warm trades a few tenths of a watt to slash p99 latency (`-84.7%` on quiet AC desktop; `-10.6%` on battery). Closed-loop `Endurance` flips both to `-17.4%` to `-22.7%` energy *and* lower p99.
+
+> **Hardware validation scope:** All published tables below were measured on a single machine (**ThinkPad · AMD Ryzen 7 PRO 5850U · 16 CPUs · Linux 7.2**). Community reports from additional CPUs (especially Intel Core Ultra hybrid P/E, AMD Ryzen 7000/8000/AI, and desktops), real-world `--cmd` workloads, and `--baseline-scx` / TLP / PPD comparisons are very welcome!
+
+Want to share results from your CPU/laptop? Run `wattdog bench --rounds 3 --markdown` and submit it via the [Benchmark Report issue template](.github/ISSUE_TEMPLATE/benchmark_report.yml).
 
 <details>
 <summary><strong>Full measured benchmark tables (ThinkPad · AMD Ryzen 7 PRO 5850U · 16 CPUs · Linux 7.2 · 2-round interleaved)</strong></summary>
@@ -535,4 +561,4 @@ Contributions and hardware benchmark reports are welcome via [github.com/frogsco
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). The BPF kernel code in `src/bpf/wattdog.bpf.c` is GPL-2.0 as required by Linux kernel `sched_ext` kfuncs.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). The BPF kernel code in `src/bpf/wattdog.bpf.c` is [GPL-2.0](LICENSE-GPL-2.0) as required by Linux kernel `sched_ext` kfuncs.
