@@ -3,13 +3,13 @@ pkgname=wattdog
 pkgver=0.8.0
 pkgrel=1
 pkgdesc="In-kernel sched_ext eBPF neural network + hardware power profiler & optimizer for Linux"
-arch=('x86_64' 'aarch64')
+arch=('x86_64')
 url="https://github.com/frogscooper/wattdog"
-license=('MIT' 'Apache-2.0')
+license=('MIT' 'Apache-2.0' 'GPL-2.0-only')
 depends=('libbpf' 'libelf' 'zlib')
 makedepends=('rust' 'cargo' 'clang' 'llvm' 'pkgconf')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('1a88d8782c3750dba8fc331f7d5a17de42fde326fb80656176e262d4cab3e4cc')
 
 prepare() {
   cd "${pkgname}-${pkgver}"
@@ -37,4 +37,5 @@ package() {
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
   install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+  install -Dm644 LICENSE-GPL-2.0 "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-GPL-2.0"
 }

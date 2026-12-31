@@ -1,11 +1,11 @@
 /*
- * wattdog.bpf.c — In-kernel sched_ext (eBPF) fixed-point Q10 Residual MLP
- * (16 -> 20 ReLU -> 4 + W_skip 16->4, 488 params) for energy-optimal,
- * latency-guarded CPU scheduling with Dual-Tier DSQs (PACK_DSQ / SPREAD_DSQ),
- * hybrid P/E-core efficiency-ordered packing, neural dynamic cluster width,
- * Zero-IPI sync IPC handoff, C-state-aware warm-core anchoring, process-group
- * concurrency & cache-hotness features, periodic timer coalescing, adaptive
- * compute tick-stride bypass, and microsecond direct DVFS (cpuperf).
+ * wattdog.bpf.c — In-kernel sched_ext (eBPF) fixed-point Recurrent SwiGLU-Q10
+ * neural network (20 -> 12x2 bilinear gated -> 5 + W_skip 20->5, 669 params x 3
+ * regimes) for energy-optimal, latency-guarded CPU scheduling with per-LLC
+ * Dual-Tier DSQs (PACK_DSQ / SPREAD_DSQ), golden-core warm anchoring, neural
+ * virtual deadlines (urgency), dynamic cluster width, Zero-IPI sync IPC
+ * handoff, process-group concurrency & cache-hotness features, periodic timer
+ * coalescing, adaptive compute tick-stride bypass, and direct DVFS (cpuperf).
  *
  * SPDX-License-Identifier: GPL-2.0
  */
@@ -275,9 +275,9 @@ static __always_inline s32 get_pack_cpu(u32 rank)
 }
 
 /*
- * Fixed-point Q10 Residual MLP forward pass (16 -> 20 branchless ReLU -> 4 + W_skip 16->4).
+ * Fixed-point Recurrent SwiGLU-Q10 forward pass (20 -> 12x2 bilinear gated -> 5 + W_skip 20->5).
  * Declared as a global (BTF_FUNC_GLOBAL) BPF subprogram so the Linux verifier validates it
- * ONCE in complete isolation (~550 insns) instead of re-verifying per caller branch path.
+ * ONCE in complete isolation instead of re-verifying per caller branch path.
  */
 struct nn_io {
     s32 feat[WATTDOG_NN_IN];
@@ -1600,7 +1600,7 @@ void BPF_STRUCT_OPS(wattdog_stopping, struct task_struct *p, bool runnable)
 }
 
 /*
- * Periodic tick hook: re-runs the 18->20->4+skip in-kernel Residual MLP for sustained
+ * Periodic tick hook: re-runs the Recurrent SwiGLU-Q10 network for sustained
  * CPU-bound tasks, with Adaptive Tick-Stride Bypass (skips 3/4 redundant ticks once
  * locked into steady compute with empty local LLC SPREAD_DSQ, clean sibling, and calm latency).
  */

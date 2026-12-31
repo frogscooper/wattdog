@@ -591,7 +591,7 @@ impl NnWeights {
         out
     }
 
-    /// Bit-exact Rust mirror of `wattdog_nn_infer()` (SwiGLU-Q10 Bilinear Gated Residual MLP).
+    /// Bit-exact Rust mirror of `wattdog_nn_infer()` (Recurrent SwiGLU-Q10 bilinear gated network).
     pub fn infer_detailed(&self, feat: [i32; NN_IN]) -> NnInferenceDetail {
         let raw = self.to_fixed_raw();
         let mut hidden = [0i32; NN_PAIRS];

@@ -1,6 +1,6 @@
 //! Live 4-tab systems instrument panel (ratatui) for Wattdog:
 //!   1. Overview  — Real-time Watts, Energy/Thermals, NN DVFS/Pack/Slice, CMA-ES, C-States, Top PIDs
-//!   2. Cores&NN  — Per-Core SMT/LLC Neural Heatmap + Live 10->16->3 Neural Brain X-Ray
+//!   2. Cores&NN  — Per-Core SMT/LLC Neural Heatmap + Live Recurrent SwiGLU-Q10 Neural Brain X-Ray
 //!   3. Latency   — 16-Bucket Log2 In-Kernel Scheduling Latency Histogram + p50/p95/p99 Traces
 //!   4. Optimize  — Interactive Scrollable Hardware Sysfs Auditor with Single-Knob Apply & Rollback
 
@@ -161,7 +161,7 @@ pub fn run_tui(
     let nn_attached = sched.is_some();
     let nn_enabled = sched.as_ref().map(|s| s.nn_enabled()).unwrap_or(false);
     let status_msg = if nn_attached {
-        "In-kernel sched_ext Q10 MLP (10->16->3) attached · Antithetic CMA-ES online".into()
+        "In-kernel sched_ext Recurrent SwiGLU-Q10 NN attached · Antithetic CMA-ES online".into()
     } else if let Some(err) = attach_err {
         format!("Diagnostic mode (kernel NN not attached: {err})")
     } else {
@@ -1116,7 +1116,7 @@ fn draw_overview(f: &mut Frame, area: Rect, s: &AppState) {
     f.render_widget(Paragraph::new(lines).block(panel("Scheduler")), rows[2]);
 }
 
-/// Tab 2: Live Per-Core Neural Heatmap (with CPPC ★ Golden Cores & V²·f Knee) + 18->20->4+skip NN X-Ray
+/// Tab 2: Live Per-Core Neural Heatmap (with CPPC ★ Golden Cores & V²·f Knee) + Recurrent SwiGLU-Q10 NN X-Ray
 fn draw_cores_nn(f: &mut Frame, area: Rect, s: &AppState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)

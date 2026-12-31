@@ -1,0 +1,21 @@
+pkgbase = wattdog
+	pkgdesc = In-kernel sched_ext eBPF neural network + hardware power profiler & optimizer for Linux
+	pkgver = 0.8.0
+	pkgrel = 1
+	url = https://github.com/frogscooper/wattdog
+	arch = x86_64
+	license = MIT
+	license = Apache-2.0
+	license = GPL-2.0-only
+	makedepends = rust
+	makedepends = cargo
+	makedepends = clang
+	makedepends = llvm
+	makedepends = pkgconf
+	depends = libbpf
+	depends = libelf
+	depends = zlib
+	source = wattdog-0.8.0.tar.gz::https://github.com/frogscooper/wattdog/archive/refs/tags/v0.8.0.tar.gz
+	sha256sums = 1a88d8782c3750dba8fc331f7d5a17de42fde326fb80656176e262d4cab3e4cc
+
+pkgname = wattdog

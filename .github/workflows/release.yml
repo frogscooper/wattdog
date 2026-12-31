@@ -43,7 +43,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           PKG="wattdog-${TAG}-x86_64-linux-gnu"
           mkdir -p "${PKG}"
-          cp target/release/wattdog README.md LICENSE-MIT LICENSE-APACHE "${PKG}/"
+          cp target/release/wattdog README.md LICENSE-MIT LICENSE-APACHE LICENSE-GPL-2.0 "${PKG}/"
           tar -czf "${PKG}.tar.gz" "${PKG}"
           sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
 
