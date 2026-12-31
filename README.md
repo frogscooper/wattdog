@@ -17,7 +17,8 @@
   <a href="#how-it-works">Architecture</a> ·
   <a href="#4-tab-tui">TUI</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="SECURITY.md">Security</a>
 </p>
 
 </div>
@@ -78,19 +79,46 @@ sudo dnf install rust cargo clang llvm libbpf-devel elfutils-libelf-devel zlib-d
 ```bash
 VER=v0.8.0
 curl -fsSLO "https://github.com/frogscooper/wattdog/releases/download/${VER}/wattdog-${VER}-x86_64-linux-gnu.tar.gz"
+curl -fsSLO "https://github.com/frogscooper/wattdog/releases/download/${VER}/wattdog-${VER}-x86_64-linux-gnu.tar.gz.sha256"
+sha256sum -c "wattdog-${VER}-x86_64-linux-gnu.tar.gz.sha256"
 tar -xzf "wattdog-${VER}-x86_64-linux-gnu.tar.gz"
 sudo install -Dm755 "wattdog-${VER}-x86_64-linux-gnu/wattdog" /usr/local/bin/wattdog
 ```
 
-**Option B — Arch Linux (`PKGBUILD`)**
+**Option B — Ubuntu / Debian (`.deb` package)**
+
+> `.deb` packages are published automatically on releases after `v0.8.0` (or build one locally from a release binary with `bash packaging/deb/build-deb.sh v0.8.0 target/release/wattdog .`).
+
+```bash
+VER=v0.9.0
+curl -fsSLO "https://github.com/frogscooper/wattdog/releases/download/${VER}/wattdog_${VER#v}_amd64.deb"
+curl -fsSLO "https://github.com/frogscooper/wattdog/releases/download/${VER}/wattdog_${VER#v}_amd64.deb.sha256"
+sha256sum -c "wattdog_${VER#v}_amd64.deb.sha256"
+sudo apt install "./wattdog_${VER#v}_amd64.deb"
+```
+
+**Option C — Arch Linux (`PKGBUILD`)**
 
 ```bash
 git clone https://github.com/frogscooper/wattdog.git
-cd wattdog/packaging/aur
+
+# Prebuilt binary (no Rust/LLVM toolchain needed)
+cd wattdog/packaging/aur-bin
+makepkg -si
+
+# Or build from source
+cd ../aur
 makepkg -si
 ```
 
-**Option C — Build from source (`cargo`)**
+**Option D — Nix / NixOS (`flake.nix`)**
+
+```bash
+nix run github:frogscooper/wattdog -- diagnose
+nix build github:frogscooper/wattdog
+```
+
+**Option E — Build from source (`cargo`)**
 
 ```bash
 git clone https://github.com/frogscooper/wattdog.git
@@ -301,6 +329,8 @@ The trainer is a pure-Rust **Paired-Antithetic Two-Stage EDP-Aware Separable CMA
 - **Hard no-throttle guardrail** — enforced in both `select_cpu` and `tick`: exceeding `--lat-budget-us` forces full `cpuperf`, physical-core spread, and minimum slice.
 - **HID input protection** — USB autosuspend automatically skips any USB class `03` (HID) device, so mice, keyboards, and touchpads never lag or disconnect.
 - **Reversible tuning** — original sysfs values are snapshotted to `~/.config/wattdog/sysfs_snapshot.json` (honoring `SUDO_USER` so `wattdog` and `sudo wattdog` share one config dir); `sudo wattdog optimize --restore` restores everything cleanly.
+
+See [SECURITY.md](SECURITY.md) for the privilege model and private vulnerability reporting.
 
 ---
 

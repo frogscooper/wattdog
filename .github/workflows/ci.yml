@@ -47,3 +47,10 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+      - name: Verify Debian (.deb) packaging
+        run: |
+          mkdir -p /tmp/deb-check
+          bash packaging/deb/build-deb.sh "0.0.0-ci" target/release/wattdog /tmp/deb-check
+          dpkg-deb --info /tmp/deb-check/wattdog_0.0.0-ci_amd64.deb
+          (cd /tmp/deb-check && sha256sum -c wattdog_0.0.0-ci_amd64.deb.sha256)

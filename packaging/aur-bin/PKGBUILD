@@ -1,0 +1,24 @@
+# Maintainer: frogscooper <https://github.com/frogscooper/wattdog>
+pkgname=wattdog-bin
+pkgver=0.8.0
+pkgrel=1
+pkgdesc="In-kernel sched_ext eBPF neural network + hardware power profiler & optimizer for Linux (prebuilt binary)"
+arch=('x86_64')
+url="https://github.com/frogscooper/wattdog"
+license=('MIT' 'Apache-2.0' 'GPL-2.0-only')
+depends=('libelf' 'zlib' 'zstd')
+provides=('wattdog')
+conflicts=('wattdog')
+source=("wattdog-v${pkgver}-x86_64-linux-gnu.tar.gz::${url}/releases/download/v${pkgver}/wattdog-v${pkgver}-x86_64-linux-gnu.tar.gz")
+sha256sums=('f805faccf0c1fb4286e87b5a8015e127df11f21bce2598a38236b71b48d5f7c6')
+
+package() {
+  cd "wattdog-v${pkgver}-x86_64-linux-gnu"
+  install -Dm755 wattdog "${pkgdir}/usr/bin/wattdog"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/wattdog/README.md"
+  install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+  if [[ -f LICENSE-GPL-2.0 ]]; then
+    install -Dm644 LICENSE-GPL-2.0 "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-GPL-2.0"
+  fi
+}

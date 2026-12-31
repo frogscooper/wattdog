@@ -15,6 +15,7 @@ pkgbase = wattdog
 	depends = libbpf
 	depends = libelf
 	depends = zlib
+	depends = zstd
 	source = wattdog-0.8.0.tar.gz::https://github.com/frogscooper/wattdog/archive/refs/tags/v0.8.0.tar.gz
 	sha256sums = 1a88d8782c3750dba8fc331f7d5a17de42fde326fb80656176e262d4cab3e4cc
 
